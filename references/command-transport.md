@@ -17,51 +17,37 @@ Add these optional fields to an otherwise valid `review-surface/2.0.0`:
 }
 ```
 
-Both hosts advertise the capability intersection. A missing or unsupported
-backend identifier does not enable command. The validator rejects unknown
-backend identifiers. DSH also requires a Core bridge and shared runner that
-both provide command; older installations do not advertise it.
+Both hosts advertise the capability intersection. A missing or unconfigured
+backend identifier does not enable command. The validator checks the syntax
+(`^[a-z0-9-]+/[0-9]+$`), while `scripts/lib/review-command.mjs` enables command
+only when a valid `review-backend.json` (`review-backend/1`) manifest for that
+`backend_id` is discovered in trusted installed Skill directories. DSH also
+requires a Core bridge and shared runner that both provide command; older
+installations do not advertise it.
 
-Allowlisted backends today are `svg-workbench/1` and
-`doc-workbench/1` (the block-level writing workbench). `doc-workbench/1` is a
-Node backend in this Core: `runBrowserCommand` dispatches to
-`scripts/doc-command.mjs`, which resolves the document from a `binding.json`
-written next to the surface (the generic surface contract deliberately carries
-no review semantics) and runs the same `scripts/lib/doc-session.mjs` the local
-workbench page uses.
+Backends such as `doc-workbench/1` (`planners-doc-workbench`) and
+`svg-workbench/1` (`planners-ppt-hell`) live in their own Skills and declare a
+root `review-backend.json` (`contract: "review-backend/1"`, `backend_id`,
+`runner` `'node'|'python3'`, `entry` contained inside the declaring Skill's
+realpath, optional `args`, `model_only_routes`, and `max_input_bytes`). Trusted
+discovery scans only `PLANNERS_REVIEW_SKILL_ROOTS`, `$PLANNERS_MODULES_HOME`,
+monorepo `NN-*` sibling category directories, and installed runtime Skill
+directories — never `surface.projectRoot`, `surface.dir`, or request-supplied
+paths.
 
-The doc channel has one action vocabulary, and it is the local host's: a browser
-call is `{ "route": ..., "body": ... }`. `route` is the local host's action name
-and `body` is the raw request body the local server already receives. The local
-page routes by `route`; the bridge forwards the same two fields unchanged and
-has no action names of its own. The browser gate is identity, not an action
-allowlist: <!-- routes:identity -->`claim`, `complete`, `patch`<!-- /routes:identity -->
-are model-side and can only enter through the `doc-command.mjs` CLI, so a browser
-call using one of them is rejected with a readable reason. Everything else the
-page needs is forwarded: <!-- routes:page -->`open`, `block`, `split`, `merge`, `reorder`,
-`structure`, `asset_replace`, `feedback`, `tasks`, `conflicts`, `decide`, `history`, `restore`,
-`notes`, `note_add`, `note_delete`, `note_reopen`, `note_submit`<!-- /routes:page -->.
-`tasks` and `conflicts` are readable from both sides. When `tasks` or `open` is
-called with model identity (`browser: false`, i.e. the CLI), the backend also
-refreshes the structural-diff baseline (`.doc-workbench/state/baseline.json`);
-the browser's 3-second `tasks` poll does not, or the baseline would always chase
-the newest revision. The next batch submit carries a `planners-doc-diff/1` in the
-task's `diff` field (see `contracts/planners-doc-diff.md`), so reading `tasks` is
-the only read entry the model needs. `doc-command.mjs` exports
-that one route table (`DOC_ROUTES`) and identity set (`DOC_IDENTITY_ROUTES`);
-`review-command.mjs` imports the identity set, so the transport never keeps a
-second list of action names.
+`model_only_routes` declared in `review-backend.json` (checked against
+`payload.route ?? payload.op`) are rejected by `review-command.mjs` before
+spawning the backend so browser calls can never invoke model-only CLI routes.
+All other backend payloads pass through to stdin unchanged.
 
-The backend implementation is fixed by the declared backend identifier.
-The runner never resolves an executable relative to the surface/project or
-accepts one in the request.
-
-Python selection is host-owned: `PLANNERS_REVIEW_PYTHON`, then `PYTHON`, then
-`python3` on PATH. Each configured value is one executable, not shell syntax
-or a command with flags. Invocation uses no shell:
+Selection of Python for `runner: "python3"` is host-owned:
+`PLANNERS_REVIEW_PYTHON`, then `PYTHON`, then `python3` on PATH. Node backends
+use `process.execPath`. Invocation uses no shell; if `args` omits `--root` or
+`{root}` / `{surface}` placeholders, `--root <canonical surface.project_root>`
+is prepended before the manifest's configured `args`:
 
 ```text
-<backend runner> --root <canonical surface.project_root> --command-json --browser
+<backend runner> <manifest.entry> [--root <canonical surface.project_root>] [...expanded args]
 ```
 
 The command JSON goes to stdin unchanged. Root is resolved from the loaded
@@ -70,10 +56,8 @@ Command-level path/executable/root overrides are rejected.
 
 ## Browser Calls
 
-The example below is a fixed-processor backend (`svg-workbench/1`): its payload
-is the processor's own command body. `doc-workbench/1` uses the `{route, body}`
-envelope described above — its `route` is the local host action name and its
-`body` is that same processor-style request body, unchanged.
+Payloads depend on the declared backend (for instance `{op, ...}` for
+`svg-workbench/1` or `{route, body}` for `doc-workbench/1`):
 
 ```js
 const review = await ReviewBridge.connect();
@@ -112,18 +96,12 @@ still reject the call. A missing capability returns `command_not_enabled`.
 
 Use the same `operation_id` and identical payload when retrying an uncertain
 write. Transport never generates or rewrites that identity and never retries
-automatically. Requests are limited to 1 MiB, processor output to 4 MiB, and
+automatically. Requests are limited to 16 MiB by default (configurable via
+`max_input_bytes` in `review-backend.json`), processor output to 4 MiB, and
 processing to 20 seconds (below the bridge's 30-second deadline). On timeout,
 retry with the original operation ID: the backend may already have committed.
 
 ## Host Integration
-
-`doc-workbench/1` dispatch follows the host: with a plugin the backend returns
-`dispatch.channel: "wake"` plus the whole wake sentence and the next CLI
-command, and the page calls `review.wake(...)`; under the no-plugin local host
-the backend writes the same task into the local inbox and returns
-`dispatch.channel: "inbox"`. Task boards and pending-review records live in
-`.doc-workbench/state/` so the page, the backend and the model CLI share locks.
 
 Local host: run `scripts/serve-review.mjs <surface> --no-open`
 or its lifecycle CLI. The endpoint is `POST /__review/command` with the command
@@ -162,14 +140,13 @@ rules. No model is required for a human command/save receipt.
 Run in the Core directory:
 
 ```bash
-node --test evals/test_command_transport.mjs
-node evals/run.mjs
-node --test evals/test_review_host.mjs
-python3 -m unittest discover -s evals -p 'test_*.py'
+npm test
+npm run test:python
 ```
 
-Run `npm test` in the candidate plugin directory. The fixture creates isolated
-trusted Skill layouts and temporary project files. Integration cases copy the
-latest candidate Store CLI at test time; no candidate PPT/backend files are
-edited. Local suites need loopback-listen permission. Plugin tests exercise the
-exported HTTP helper boundary and route registration, not a live DSH profile.
+The transport and discovery suites create isolated trusted Skill layouts and
+temporary mock/stateful backends inside each test, so `planners-review-core`
+validates standalone with zero dependency on downstream Skills. Local suites
+need loopback-listen permission. Integration against live DSH Review Dock runs
+in `dsh-review-dock` (`npm test`), and downstream backend integration (`doc-workbench/1`,
+`svg-workbench/1`) lives in `planners-doc-workbench` and `planners-ppt-hell`.

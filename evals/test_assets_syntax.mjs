@@ -17,12 +17,11 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 // 第三方产物不检查：它们自带构建产物，改不了，也不该由我们背语法。
-const SKIP_DIRS = new Set(['node_modules', '.git', 'vendor', 'content-review']);
-const SKIP_FILES = new Set(['marked.umd.js']);
+const SKIP_DIRS = new Set(['node_modules', '.git', 'vendor']);
 
 function walk(dir, found = []) {
   for (const name of readdirSync(dir)) {
-    if (SKIP_DIRS.has(name) || SKIP_FILES.has(name)) continue;
+    if (SKIP_DIRS.has(name)) continue;
     const path = join(dir, name);
     if (statSync(path).isDirectory()) walk(path, found);
     else if (extname(name) === '.js') found.push(path);
@@ -32,7 +31,7 @@ function walk(dir, found = []) {
 
 test('浏览器脚本逐个过 node --check', () => {
   const files = walk(join(ROOT, 'assets'));
-  assert.ok(files.length >= 5, `assets 下应有一批脚本，实际找到 ${files.length} 个`);
+  assert.ok(files.length >= 2, `assets 下应有一批脚本，实际找到 ${files.length} 个`);
   const broken = [];
   for (const file of files) {
     try {

@@ -1,7 +1,19 @@
 # 产物批注层（annotate）
 
-> 给**产出物本身是 HTML** 的任务用的一层，与内容无关：直接改正文、点选元素、框选区域、选中一句话。
-> 它不替代 Skill 已有的审阅页（那仍然是各 Skill 自己的事），只在"人要指着页面说"的场合补上那一层。
+> 面向用户的独立静态 HTML 空间批注入口：当 Agent 生成或用户提供一份独立 HTML（报告、结构图、原型、落地页、SVG 页）并希望直接在网页上修改或圈选时使用。
+> 支持四种采集：直接改正文、点选元素、框选区域、选中一句话。它不替代 Skill 已有的审阅页（那仍然是各 Skill 自己的事），只在"人要指着页面说"的场合补上那一层，且**原 HTML 文件零改动**。
+
+## 显式用户入口：一条命令直接挂载
+
+当用户要求对任意独立 HTML 进行空间批注时，Agent 按以下闭环执行（不要去改写原 HTML 源码）：
+
+1. **生成审阅面**：`node "<本模组>/scripts/open-artifact.mjs" --entry <artifact.html> --json`
+2. **挂载呈现**：
+   - **有 DSH**：调用 `review_open({ surface })` 挂入右侧栏原生标签；
+   - **无 DSH**：执行 `node "<本模组>/scripts/review-host.mjs" start "<surface>"`（或 `serve-review.mjs`）起本地浏览器宿主；
+3. **收件与返修**：收到 `annotations.json`（`artifact-annotations/1`）后按批注项（`text-edit` / `element` / `region` / `text-comment`）对原 HTML 或其源数据做局部 patch。
+
+**暗色模式透传**：`review-bridge.js` 连接后会自动把宿主的明暗主题同步到 `document.body[data-ds-dark-theme]`（DSH 侧栏随父窗口 `init` / `review/theme` 实时切换；无插件本地宿主跟随 `prefers-color-scheme: dark`）。`annotate.js` 的工具栏、弹层与批注抽屉已通过 `body[data-ds-dark-theme]` 自动适配暗色（有 `dsh-tokens.css` 时走 `--dsw-*` 令牌，无令牌的独立 HTML 走暗色兜底色板）。
 
 ## 谁负责什么
 

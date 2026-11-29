@@ -14,6 +14,8 @@
  *   img.src = await review.asset('shots/page-03.png', { v: 'v2' })   // 资产：两种宿主都可用
  *   var snap = JSON.parse(await review.readText('state.json'))   // 取非图片资产（文本）
  *   review.on('changed', (payload) => …)      // 宿主推来的「变了」（payload 形状由 Skill 定，宿主不解释）
+ *   review.theme                                // 当前宿主主题：'dark' | 'light'（桥自动同步 body[data-ds-dark-theme]）
+ *   review.on('theme', ({ theme }) => …)       // 宿主或系统明暗主题实时切换
  *
  * 刻意不做的事：不碰 localStorage / sessionStorage（不透明源下会抛），不解释反馈的形状，
  * 不知道「页」「镜」「Beat」是什么。
@@ -22,6 +24,87 @@
   'use strict';
 
   var VERSION = '2.0.0';
+  var DARK_ATTR = 'data-ds-dark-theme';
+  var LIGHT_ATTR = 'data-ds-light-theme';
+
+  function getDoc() {
+    return window.document || (typeof document !== 'undefined' ? document : null);
+  }
+
+  function normalizeTheme(value) {
+    return value === 'dark' ? 'dark' : 'light';
+  }
+
+  function readBodyTheme() {
+    var doc = getDoc();
+    var body = doc && doc.body;
+    return body && typeof body.hasAttribute === 'function' && body.hasAttribute(DARK_ATTR) ? 'dark' : 'light';
+  }
+
+  function themeOptedOut(options) {
+    if (options && (options.theme === false || options.followSystemTheme === false || options.syncTheme === false)) {
+      return true;
+    }
+    var doc = getDoc();
+    if (!doc) return false;
+    var rootAttr = doc.documentElement && typeof doc.documentElement.getAttribute === 'function'
+      ? doc.documentElement.getAttribute('data-review-theme')
+      : null;
+    var bodyAttr = doc.body && typeof doc.body.getAttribute === 'function'
+      ? doc.body.getAttribute('data-review-theme')
+      : null;
+    return rootAttr === 'off' || rootAttr === 'manual' || bodyAttr === 'off' || bodyAttr === 'manual';
+  }
+
+  function createThemeSync(options) {
+    var current = readBodyTheme();
+    var pending = null;
+    var wiredReady = false;
+
+    function applyToBody(theme) {
+      var doc = getDoc();
+      var body = doc && doc.body;
+      if (!body) {
+        pending = theme;
+        if (!wiredReady && doc && typeof doc.addEventListener === 'function') {
+          wiredReady = true;
+          doc.addEventListener('DOMContentLoaded', function () {
+            if (pending !== null) {
+              var next = pending;
+              pending = null;
+              applyToBody(next);
+            }
+          });
+        }
+        return;
+      }
+      pending = null;
+      if (theme === 'dark') {
+        if (typeof body.setAttribute === 'function') body.setAttribute(DARK_ATTR, '');
+        if (typeof body.removeAttribute === 'function') body.removeAttribute(LIGHT_ATTR);
+      } else {
+        if (typeof body.removeAttribute === 'function') body.removeAttribute(DARK_ATTR);
+        if (typeof body.setAttribute === 'function') body.setAttribute(LIGHT_ATTR, '');
+      }
+    }
+
+    return {
+      get: function () { return current; },
+      set: function (value) {
+        current = normalizeTheme(value);
+        if (!themeOptedOut(options)) applyToBody(current);
+        return current;
+      }
+    };
+  }
+
+  function withThemeProperty(api, theme) {
+    Object.defineProperty(api, 'theme', {
+      enumerable: true,
+      get: function () { return theme.get(); }
+    });
+    return api;
+  }
 
   function nonce() {
     var bytes = new Uint8Array(16);
@@ -49,6 +132,7 @@
     var capabilities = [];
     var assetCache = {};
     var settled = null;
+    var theme = createThemeSync(options);
 
     var sticky = {};
     function emit(event, payload) {
@@ -80,13 +164,16 @@
       if (!data || data.__review !== true) return;
       // 反向防冒充：不透明源的 event.origin 是 "null"，不可鉴权；只能比对 source
       if (event.source !== window.parent) return;
-      if (data.type === 'init') {
+      if (data.type === 'init' || data.type === 'review/init') {
         if (data.nonce !== myNonce) return;
         hostAssetBase = data.assetBase || './';
         surfaceInfo = data.surface || null;
         capabilities = data.capabilities || [];
+        if (data.theme === 'dark' || data.theme === 'light') {
+          theme.set(data.theme);
+        }
         if (settled) settled();
-        emit('ready', { host: data.host || null, surface: surfaceInfo });
+        emit('ready', { host: data.host || null, surface: surfaceInfo, theme: theme.get() });
         return;
       }
       if (data.nonce !== myNonce) return;
@@ -96,6 +183,13 @@
         delete pending[data.id];
         if (data.ok) slot.resolve(data.value);
         else slot.reject(new Error(data.error || 'review 宿主拒绝了这次调用'));
+        return;
+      }
+      if (data.type === 'review/theme') {
+        var nextTheme = (data.payload && data.payload.theme) || data.theme;
+        if (nextTheme === 'dark' || nextTheme === 'light') {
+          emit('theme', { theme: theme.set(nextTheme) });
+        }
         return;
       }
       // 规范拼法是 review/changed（宿主 → 页面的一条"戳"）。旧拼法 changed 容忍但会出声 ——
@@ -117,7 +211,7 @@
     send({ type: 'hello', bridge: VERSION, surface: options.surface || null });
 
     return ready.then(function () {
-      return {
+      return withThemeProperty({
         transport: 'postMessage',
         bridgeVersion: VERSION,
         surface: surfaceInfo,
@@ -180,7 +274,7 @@
           }
           return function () { listeners[event] = (listeners[event] || []).filter(function (f) { return f !== handler; }); };
         }
-      };
+      }, theme);
     });
   }
 
@@ -190,6 +284,7 @@
     var listeners = {};
     var assetCache = {};
     var capabilities = (options && options.capabilities) || [];
+    var theme = createThemeSync(options);
     // 契约里页面的 `rel` 相对 `dir`，而**页面自己那一层不一定就是 dir**（第二家 video-craft
     // 的页面在 `<project>/review/` 下，dir 是项目根 → './' 会指向 /review/，与插件侧不一致）。
     // 所以宿主在注入桥的时候顺带注入真正的 base；没有就用页面自己那一层（页面就在 dir 根时两者相同）。
@@ -234,6 +329,20 @@
     sample();
     window.setInterval(sample, 2000);
 
+    // 无插件本地宿主随系统 prefers-color-scheme 自动同步 data-ds-dark-theme（除非页面显式关闭）
+    var mql = typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-color-scheme: dark)')
+      : null;
+    if (mql && !themeOptedOut(options)) {
+      theme.set(mql.matches ? 'dark' : 'light');
+      var onMediaChange = function (ev) {
+        if (themeOptedOut(options)) return;
+        emit('theme', { theme: theme.set(ev && ev.matches ? 'dark' : 'light') });
+      };
+      if (typeof mql.addEventListener === 'function') mql.addEventListener('change', onMediaChange);
+      else if (typeof mql.addListener === 'function') mql.addListener(onMediaChange);
+    }
+
     // 先问宿主支持什么能力，**再交出对象**。曾经不是这样：返回对象时取了当时的空数组，
     // 而后到的 fetch 重新绑定了变量（不是改数组内容），于是 review.capabilities 永远是 [] —— 
     // upload() 走闭包所以能用，属性却是空的（实测抓到过）。
@@ -242,7 +351,7 @@
       .then(function (value) { capabilities = value.capabilities || []; })
       .catch(function () { /* 拿不到就当作不支持 */ });
 
-    return capabilitiesReady.then(function () { return {
+    return capabilitiesReady.then(function () { return withThemeProperty({
       transport: 'http',
       bridgeVersion: VERSION,
       surface: null,
@@ -301,7 +410,7 @@
         }
         return function () { listeners[event] = (listeners[event] || []).filter(function (f) { return f !== handler; }); };
       }
-    }; });
+    }, theme); });
   }
 
   window.ReviewBridge = { connect: connect, VERSION: VERSION };

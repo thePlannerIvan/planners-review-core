@@ -79,15 +79,16 @@ export function surfacePaths(surface) {
   const doc = readSurface(path);
   const base = dirname(path);
   const dir = resolve(base, text(doc.dir) || '.');
+  const feedback = doc.feedback ? resolve(base, text(doc.feedback)) : null;
   return {
     surface: path,
     base,
     dir,
     projectRoot: resolve(base, text(doc.project_root) || '.'),
     entry: resolve(dir, text(doc.entry)),
-    feedback: doc.feedback ? resolve(base, text(doc.feedback)) : null,
+    feedback,
     watch: (Array.isArray(doc.watch) ? doc.watch : []).map((rel) => resolve(base, text(rel))),
-    wakeLog: resolve(base, WAKE_LOG_NAME),
+    wakeLog: feedback ? resolve(dirname(feedback), WAKE_LOG_NAME) : resolve(base, WAKE_LOG_NAME),
   };
 }
 
@@ -158,15 +159,25 @@ export function servedEntryIsOurs(entry, served) {
   } catch {
     return false;
   }
-  const at = disk.indexOf(BRIDGE_PLACEHOLDER);
-  if (at < 0) return false;                                  // 磁盘上这页没有注入点
-  const head = Buffer.from(disk.slice(0, at), 'utf8');
-  const tail = Buffer.from(disk.slice(at + BRIDGE_PLACEHOLDER.length), 'utf8');
   const body = Buffer.isBuffer(served) ? served : Buffer.from(served);
-  if (body.includes(Buffer.from(BRIDGE_PLACEHOLDER, 'utf8'))) return false;
+  const at = disk.indexOf(BRIDGE_PLACEHOLDER);
+  if (at >= 0) {
+    const head = Buffer.from(disk.slice(0, at), 'utf8');
+    const tail = Buffer.from(disk.slice(at + BRIDGE_PLACEHOLDER.length), 'utf8');
+    if (body.includes(Buffer.from(BRIDGE_PLACEHOLDER, 'utf8'))) return false;
+    if (body.length <= head.length + tail.length) return false;
+    if (!body.subarray(0, head.length).equals(head)) return false;
+    return body.subarray(body.length - tail.length).equals(tail);
+  }
+  // 原样 HTML 入口（无 {{REVIEW_BRIDGE}} 标记，如 open-artifact.mjs）：宿主会在 </body> 前或末尾注入桥（及批注层）。
+  if (!body.includes(Buffer.from('/__review/bridge.js', 'utf8'))) return false;
+  const closeBody = /<\/body\s*>/i.exec(disk);
+  const splitAt = closeBody ? closeBody.index : disk.length;
+  const head = Buffer.from(disk.slice(0, splitAt), 'utf8');
+  const tail = Buffer.from(disk.slice(splitAt), 'utf8');
   if (body.length <= head.length + tail.length) return false;
   if (!body.subarray(0, head.length).equals(head)) return false;
-  return body.subarray(body.length - tail.length).equals(tail);
+  return tail.length === 0 || body.subarray(body.length - tail.length).equals(tail);
 }
 
 async function getBytes(url, timeoutMs = 3000) {

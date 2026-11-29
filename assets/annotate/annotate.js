@@ -280,7 +280,7 @@
 
   /* ============================== 样式 ============================== */
 
-  var CSS = [
+  var SHEET_CSS = [
     ':host{',
     '  --ra-accent: var(--dsw-static-blue-500, #3b82f6);',
     '  --ra-accent-ink: var(--dsw-static-blue-600, #2563eb);',
@@ -294,6 +294,16 @@
     '  font-family: var(--dsw-font-family-text-default, -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif);',
     '  font-size: 13px; color: var(--ra-ink);',
     '  -webkit-font-smoothing: antialiased;',
+    '}',
+    ':host-context(body[data-ds-dark-theme]){',
+    '  color-scheme: dark;',
+    '  --ra-ink: var(--dsw-alias-label-primary, #e9e9ec);',
+    '  --ra-ink-2: var(--dsw-alias-label-secondary, #9a9aa2);',
+    '  --ra-ink-3: var(--dsw-alias-label-tertiary, #71717a);',
+    '  --ra-bg: var(--dsw-alias-bg-base, #151517);',
+    '  --ra-surface: var(--dsw-alias-bg-layer-2, #2c2c2e);',
+    '  --ra-border: var(--dsw-alias-border-l2, rgba(255,255,255,.12));',
+    '  --ra-shadow: 0 8px 28px rgba(0,0,0,.45), 0 1px 2px rgba(0,0,0,.28);',
     '}',
     '*{box-sizing:border-box}',
     '.boxes{position:fixed;inset:0;pointer-events:none;z-index:1}',
@@ -413,7 +423,7 @@
 
     var shadow = host.attachShadow({ mode: 'open' });
     shadow.innerHTML = [
-      '<style>' + CSS + '</style>',
+      '<style>' + SHEET_CSS + '</style>',
       '<div class="boxes" part="boxes"></div>',
       '<div class="hint" part="hint" hidden></div>',
       '<div class="marquee" part="marquee" hidden></div>',

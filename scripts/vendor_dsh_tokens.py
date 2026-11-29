@@ -28,6 +28,7 @@
 
     python3 scripts/vendor_dsh_tokens.py                      # 默认找 /Applications 下那个 App
     python3 scripts/vendor_dsh_tokens.py --app "/path/to/DeepSeek Harness.app"
+    python3 scripts/vendor_dsh_tokens.py --check              # 核对已装 DSH 版本/哈希与 vendored CSS 是否漂移
 
 （这是**接缝里唯一**需要 macOS + 本机装了 DSH 才能跑的脚本；其余脚本事平台无关。）
 
@@ -119,9 +120,9 @@ def sha(text):
 def read_asar(asar):
     """把 app.asar 的文件表读出来，返回 {路径: 取内容的函数}。"""
     raw = Path(asar).read_bytes()
-    json_size = struct.unpack('<I', raw[12:16])[0]
+    header_size, _string_header, json_size = struct.unpack('<III', raw[4:16])
     tree = json.loads(raw[16:16+json_size].decode('utf-8'))
-    base = 16 + json_size
+    base = 8 + header_size
     files = {}
 
     def walk(node, path=''):
@@ -187,12 +188,112 @@ def as_block(table, indent='  '):
     return '\n'.join(f'{indent}{name}: {value};' for name, value in table.items())
 
 
+def parse_vendored_metadata(css_text):
+    """从 vendored dsh-tokens.css 头部解析版本号与 welcome.css sha256。"""
+    ver_match = re.search(r'DeepSeek Harness 桌面端\s+([^\s。]+)', css_text)
+    if not ver_match:
+        ver_match = re.search(r'从\s+([^\s]+)\s+抄的', css_text)
+    sha_match = re.search(r'sha256\s+([0-9a-fA-F]{16,64})', css_text)
+    return (
+        ver_match.group(1).strip() if ver_match else None,
+        sha_match.group(1).lower() if sha_match else None,
+    )
+
+
+def check_drift(app_dir, css_path):
+    """比对本机已装 DSH 发行版与 vendored dsh-tokens.css 头部版本及 welcome.css 哈希。"""
+    if not css_path.is_file():
+        report = {
+            'ok': False,
+            'status': 'missing_vendored',
+            'dsh_installed': (app_dir/'Contents/Info.plist').is_file(),
+            'app_path': str(app_dir),
+            'css_path': str(css_path),
+            'vendored_version': None,
+            'vendored_sheet_sha': None,
+            'installed_version': None,
+            'installed_sheet_sha': None,
+            'version_drift': True,
+            'sheet_sha_drift': False,
+            'drift': True,
+            'message': f'找不到 vendored 令牌表 {css_path}；请先运行 python3 scripts/vendor_dsh_tokens.py',
+        }
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 1
+
+    vendored_version, vendored_sheet_sha = parse_vendored_metadata(css_path.read_text(encoding='utf-8'))
+    plist = app_dir/'Contents/Info.plist'
+    if not plist.is_file():
+        report = {
+            'ok': True,
+            'status': 'skipped_no_dsh',
+            'dsh_installed': False,
+            'app_path': str(app_dir),
+            'css_path': str(css_path),
+            'vendored_version': vendored_version,
+            'vendored_sheet_sha': vendored_sheet_sha,
+            'installed_version': None,
+            'installed_sheet_sha': None,
+            'version_drift': False,
+            'sheet_sha_drift': False,
+            'drift': False,
+            'message': '本机未安装 DeepSeek Harness.app（或无头 CI 环境），跳过现场漂移比对',
+        }
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+
+    installed_version = app_version(app_dir)
+    installed_sheet_sha = None
+    asar = app_dir/'Contents/Resources/app.asar'
+    if asar.is_file():
+        blob, _files, _raw = read_asar(asar)
+        sheet_text = blob(SHEET)
+        if sheet_text:
+            installed_sheet_sha = sha(sheet_text)[:32]
+
+    version_drift = (vendored_version is None) or (vendored_version != installed_version)
+    sheet_sha_drift = (installed_sheet_sha is not None) and (vendored_sheet_sha != installed_sheet_sha)
+    drift = version_drift or sheet_sha_drift
+    if drift:
+        message = (
+            f'DSH 令牌漂移：vendored={vendored_version or "unknown"} '
+            f'({vendored_sheet_sha or "unknown"}) != installed={installed_version} '
+            f'({installed_sheet_sha or "unknown"})；请重跑 python3 scripts/vendor_dsh_tokens.py'
+        )
+    else:
+        message = f'DSH 令牌与本机 {installed_version} 一致（{installed_sheet_sha or "no-asar"}）'
+
+    report = {
+        'ok': not drift,
+        'status': 'drift' if drift else 'in_sync',
+        'dsh_installed': True,
+        'app_path': str(app_dir),
+        'css_path': str(css_path),
+        'vendored_version': vendored_version,
+        'vendored_sheet_sha': vendored_sheet_sha,
+        'installed_version': installed_version,
+        'installed_sheet_sha': installed_sheet_sha,
+        'version_drift': version_drift,
+        'sheet_sha_drift': sheet_sha_drift,
+        'drift': drift,
+        'message': message,
+    }
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 1 if drift else 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--app', default=str(DEFAULT_APP), help='DeepSeek Harness.app 路径')
+    ap.add_argument('--css', default=str(OUT_CSS), help='vendored dsh-tokens.css 路径')
+    ap.add_argument('--check', action='store_true', help='比对本机 DSH 版本/哈希与 vendored CSS 是否漂移')
     args = ap.parse_args()
 
     app_dir = Path(args.app).expanduser()
+    css_path = Path(args.css).expanduser()
+    if args.check:
+        return check_drift(app_dir, css_path)
+
     version = app_version(app_dir)
     asar = app_dir/'Contents/Resources/app.asar'
     if not asar.is_file():
@@ -296,7 +397,7 @@ def main():
         radius=as_block(radius), motion=as_block(motion), base=as_block(base),
         derived=as_block(derived),
     )
-    OUT_CSS.write_text(body, encoding='utf-8')
+    css_path.write_text(body, encoding='utf-8')
     OUT_LICENSE.write_text(license_text.rstrip()+'\n', encoding='utf-8')
 
     print(f'桌面端 {version} ← {SHEET}')
@@ -308,7 +409,7 @@ def main():
     if differing[:6]:
         print('  写法不同样例：', '、'.join(sorted(differing)[:6]))
     print(f'  许可：{LICENSE_IN_ASAR}（已另存 dsh-tokens.LICENSE.txt）')
-    print(f'写出 {OUT_CSS.relative_to(HERE.parent)}（{OUT_CSS.stat().st_size} 字节）')
+    print(f'写出 {css_path}（{css_path.stat().st_size} 字节）')
 
 
 if __name__ == '__main__':

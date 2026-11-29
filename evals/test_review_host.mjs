@@ -114,6 +114,16 @@ try {
     const state = await startHost(surface); hosts.push(state);
     const page = Buffer.from(await (await fetch(state.url)).arrayBuffer());
     truthy('真宿主 serve 回来的页面 → 认（不然上面那些"认"没有意义）', servedEntryIsOurs(entry, page));
+
+    // 原样 HTML 入口（无 {{REVIEW_BRIDGE}} 标记，如 open-artifact.mjs）→ 存活复用必须认得出来
+    const rawSurface = project('raw-inject');
+    const rawEntry = join(rawSurface, '..', 'index.html');
+    writeFileSync(rawEntry, '<!doctype html><html><body><h1>Unmodified Report</h1></body></html>\n', 'utf8');
+    const rawState = await startHost(rawSurface); hosts.push(rawState);
+    const rawServed = Buffer.from(await (await fetch(rawState.url)).arrayBuffer());
+    truthy('原样 HTML 自动注桥 → servedEntryIsOurs 认得出来', servedEntryIsOurs(rawEntry, rawServed));
+    truthy('原样 HTML 活宿主 → hostAlive 复用而非重复拉起', (await hostAlive(rawSurface, rawState)) !== null);
+    falsy('未经宿主注入的原样静态 HTML → 不认', servedEntryIsOurs(rawEntry, readFileSync(rawEntry)));
   }
 
   console.log('启动自证（跨行 JSON）');

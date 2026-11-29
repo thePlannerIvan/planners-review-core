@@ -83,8 +83,9 @@ if (doc !== null) {
     err('annotate_shape', `annotate 只能是 true / false，实际 ${JSON.stringify(doc.annotate)}`);
   }
   const KNOWN_CAPABILITIES = ['asset-upload', 'draft', 'command'];
-  if (doc.command_backend !== undefined && !['svg-workbench/1', 'doc-workbench/1'].includes(doc.command_backend)) {
-    err('command_backend', 'command_backend must be an allowlisted workbench identifier');
+  if (doc.command_backend !== undefined
+      && (typeof doc.command_backend !== 'string' || !/^[a-z0-9-]+\/[0-9]+$/.test(doc.command_backend))) {
+    err('command_backend', 'command_backend must match ^[a-z0-9-]+/[0-9]+$ (e.g. svg-workbench/1)');
   }
   if (Array.isArray(doc.capabilities) && doc.capabilities.includes('command') && doc.command_backend === undefined) {
     warn('command_backend_missing', 'command capability has no command_backend; hosts will not advertise it');

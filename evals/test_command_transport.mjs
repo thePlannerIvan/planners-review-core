@@ -45,10 +45,14 @@ test('local host preserves backend rejection details despite nonzero CLI exit', 
 test('local host refuses browser model, unknown operations and execution overrides before spawn', async (t) => {
   const f = await commandFixture(t);
   const origin = await startCommandHost(t, f);
-  const invalid = [null, [], { op: 'resolve' }, { op: 'checkout' }, { op: 'shell' }, { op: 'save', author: 'model' },
+  const invalid = [null, [], { op: 'resolve' }, { op: 'checkout' }, { op: 'add_page' }, { op: 'delete_page' }, { op: 'save', author: 'model' },
     { op: 'save', root: '/tmp/another' }, { op: 'state', executable: '/bin/sh' }, { op: 'state', command_backend: '/tmp/evil.py' }];
   for (const payload of invalid) assert.equal((await (await post(origin, payload)).json()).ok, false);
   assert.equal((await f.calls()).length, 0);
+  // Disallowed op not in model_only_routes is rejected by the backend manifest entry itself.
+  const unknown = await (await post(origin, { op: 'shell' })).json();
+  assert.equal(unknown.ok, false);
+  assert.equal(unknown.code, 'invalid_command');
 });
 
 test('local command requires POST/JSON and same-origin browser requests', async (t) => {
@@ -83,7 +87,8 @@ test('shared runner restricts root to loaded surface and bounds input/output', a
   const surface = { data: f.data, projectRoot: f.project, dir: f.dir };
   assert.equal((await runner.runBrowserCommand({ ...surface, projectRoot: 'relative' }, { op: 'state' })).code, 'command_project_root');
   assert.equal((await runner.runBrowserCommand({ ...surface, dir: f.base }, { op: 'state' })).code, 'command_project_root');
-  assert.equal((await runner.runBrowserCommand(surface, { op: 'state', notes: 'x'.repeat(1024 * 1024) })).code, 'command_input_limit');
+  assert.equal((await runner.runBrowserCommand(surface, { op: 'state', notes: 'x'.repeat(2 * 1024 * 1024) })).ok, true);
+  assert.equal((await runner.runBrowserCommand(surface, { op: 'state', notes: 'x'.repeat(16 * 1024 * 1024) })).code, 'command_input_limit');
   for (const fixture_mode of ['invalid', 'bad-envelope', 'crash']) {
     assert.equal((await runner.runBrowserCommand(surface, { op: 'state', fixture_mode })).code, 'command_invalid_response');
   }

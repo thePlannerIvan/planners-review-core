@@ -20,33 +20,15 @@ review-bridge.js ──┘
 | `scripts/validate-surface.mjs` | **唯一校验器** | 结构、路径包含性、桥的哈希一致性 | CLI，输出 JSON，非零即不合规 | 不评价审阅设计 |
 | `assets/annotate/annotate.js` | **与内容无关的批注层**（单文件、shadow DOM、无依赖） | 四种采集（改字 / 点选 / 框选 / 选句）、版本读取、草稿自动保存与恢复、`artifact-annotations/1` | 由宿主在 `annotate: true` 时内联；协议见 [annotate.md](annotate.md) | 不认识审阅语义，不写文件，不唤醒（走桥） |
 | `assets/review-bridge.js` | 页面与宿主之间唯一的说话方式 | 两种传输（postMessage / fetch）、文件、资产、命令与唤醒 | `window.ReviewBridge.connect()`；由宿主注入 | 不解释反馈形状或页面版本 |
-| `scripts/lib/review-command.mjs` | 受限后端命令传输 | 固定处理器解析、进程限制、结构化回执 | `runBrowserCommand(surface,payload)`；两种宿主复用 | 不定义 SVG、版本或任务语义，不执行页面提供的程序 |
+| `scripts/lib/review-command.mjs` | 位置信任后端发现与受限命令传输 | `review-backend/1` 清单发现、`model_only_routes` 拦截、进程限制、结构化回执 | `runBrowserCommand(surface,payload)`；两种宿主复用 | 不硬编码下游后端、不定义业务语义、不执行页面或项目目录提供的程序 |
 | `scripts/open-artifact.mjs` | **一条命令给已有产物做面** | 写 surface（`annotate: true`）、跑校验、给出 `review_open` 调用 | CLI | 不碰产物本身，不替人决定审什么 |
 | `scripts/serve-review.mjs` | 没有 DSH 时的宿主 | serve `dir`、写 feedback、wake 落日志、版本令牌 | CLI | 不唤醒 Agent（没人可唤）—— 打印提示让人回对话 |
 | `scripts/review-host.mjs` | **宿主的生命周期，唯一实现**（Node CLI） | 写/校验 surface、起/复用宿主、判死活与**身份**、停干净、找 node、解析启动自证、越界出声 | `write` / `validate` / `state` / `alive` / `start` / `stop` / `open` ＋ `pid` / `report` / `match` / `constants`；入参是**一个 surface 路径** | **不认识任何 Skill 的业务**：不解释审的是什么，也不需要在替谁干活；文档内容由各家的 `surface_document()` 建 |
 | `scripts/lib/review_host.py` | **只是传输层**（Python） | spawn `review-host.mjs` + 解析 JSON + 映射名字 | 同名函数给 Python 调用方；只有 `node_binary()` 留在这一侧（怎么启动 CLI）；**开浏览器也归实现侧**（`launchBrowser()` / `--no-open`） | **判据一条都没有** —— 僵尸、身份、越界、日志解析全在 Node 侧（上面那一行） |
 
-### 文字工作台：两个入口、一个内核
+### 独立命令后端的接入方式（`review-backend.json`）
 
-块级工作稿有两个入口，但只有一份写盘逻辑：
-
-| 层 | 本地页 | DSH 侧栏 |
-|---|---|---|
-| 页面 | `assets/workbench/*.html/js`（`/api/*`） | 同一批文件，由 `scripts/doc-surface.mjs` 内联成自包含入口；宿主注入桥 |
-| 传输 | `doc-transport.js` 的 local 段 | 同一文件的 sidebar 段 → `review.command` / `review.wake` / `review.asset` |
-| 入口适配 | `scripts/doc-workbench.mjs`（HTTP 路由） | `scripts/doc-command.mjs`（`doc-workbench/1` 命令后端） |
-| 内核 | `scripts/lib/doc-session.mjs`（解析、块级写、journal、锁、裁决） | **同一个** |
-| 旁路状态 | `scripts/lib/doc-boards.mjs` → `.doc-workbench/state/` | **同一份**（模型 CLI 跨进程可见） |
-| 批注草稿 | `scripts/lib/doc-notes.mjs` → `.doc-workbench/notes.json`（`planners-doc-notes/1`，块级 / 整份） | **同一份**（攒批、可跨天恢复） |
-| 结构 diff 基准 | `scripts/lib/doc-diff.mjs` → `.doc-workbench/state/baseline.json`（`planners-doc-baseline/1`） | **同一份**（模型取稿时刷新，人提交批次时随任务给回 `planners-doc-diff/1`） |
-
-侧栏不允许页面自己拼第二套写盘，也不允许桥有自己的动作词汇表。通道只发
-`{route, body}`：`route` 是本地宿主那条路的动作名，`body` 是本地服务器本来就会收到的
-原始请求体。本地页按 `route` 直接路由，侧栏桥只把这两个字段原样转发、不翻译。
-白名单管身份不管动作：`claim` / `complete` / `patch` 是模型侧身份，只能从
-`doc-command.mjs` CLI 进来，页面需要的其余动作一律放行。路由表（`DOC_ROUTES`）与
-身份集（`DOC_IDENTITY_ROUTES`）只在 `doc-command.mjs` 定义一次，
-`lib/review-command.mjs` 直接引用身份集。
+各工作台 Skill（例如 `planners-doc-workbench` 的 `doc-workbench/1` 与 `planners-ppt-hell` 的 `svg-workbench/1`）在各自根目录提供 `review-backend.json`（`review-backend/1`），声明 `backend_id`、`runner`、`entry`（规范路径必须落在声明 Skill 自身目录内）、`args`、`model_only_routes` 与 `max_input_bytes`。`review-command.mjs` 仅扫描受信安装根发现这些清单，并在 `runBrowserCommand` 执行前拦截 `model_only_routes`、非人工 `author` 与路径/执行参数覆写。
 
 ### 为什么生命周期是 Node，而不是 Python
 
@@ -107,7 +89,8 @@ review-bridge.js ──┘
 
 ## 退役
 
-- `content-workbench/1`（2026-11-21 退役）：前代按页指纹的 `render-content-review.mjs` / `content-workbench.mjs` / `content-snapshot.mjs` 已由 `doc-workbench/1`（`planners-doc/2` 通用文字工作台）取代；仅保留 `assets/content-review/marked.umd.js`、旧 JSON 只读挂载 `scripts/lib/doc-legacy.mjs` 与通用 `scripts/review-ui.mjs`。
+- `doc-workbench/1` 迁出至独立 Skill `00-system/planners-doc-workbench`（2026-11）：旧手写 `contenteditable` 前端、工作台内核、旧 `planners-doc` 契约与 `/1`→`/2` 迁移器已从 `planners-review-core` 移除，底座只保留基于位置信任 `review-backend.json` 的命令传输。
+- `content-workbench/1`（2026-11-21 退役）：前代按页指纹的 `render-content-review.mjs` / `content-workbench.mjs` / `content-snapshot.mjs` 已退役。
 - `review-surface/1.0.0`（2026-09-26 退役）：它试图让宿主理解审阅语义（`unit` / `version` / `decisions` / `required_decisions` / `assets`），与"能力、内容、文件结构归 Skill"的裁定相悖。归档在 `_archive/review-surface-1.0.0-retired-2026-09-26/`。
 
 ## 已知缺口（记着，暂时不做）

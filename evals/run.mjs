@@ -444,20 +444,16 @@ try {
   else bad(`整句覆盖没生效：${JSON.stringify(wakeLog[wakeLog.length - 1])}`);
 
   // capabilities = 宿主支持 ∩ surface 声明（"这个面现在真正能用的"）。这个 fixture 什么
-  // 都没声明 → 必须是空的。旧断言写的是"包含 asset-upload"，那是把 bug 当成规范写进了测试。
+  // 都没声明 → 必须是空的；且未声明 asset-upload 时直接 POST upload 必须 403 拒绝。
   const caps = await (await fetch(`${base}/__review/capabilities`)).json();
   if (Array.isArray(caps.capabilities) && caps.capabilities.length === 0) {
     ok('surface 没声明能力 → capabilities 为空（不广告它没要的东西）');
   } else bad(`capabilities 不对：${JSON.stringify(caps)}`);
 
-  const up = await (await fetch(`${base}/__review/upload?rel=shots/new.png`, { method: 'POST', body: Buffer.from([9, 9, 9]) })).json();
-  const uploaded = join(reviewDir, 'shots', 'new.png');
-  if (up.ok && existsSync(uploaded) && readFileSync(uploaded).length === 3) ok('POST upload → 字节落盘');
-  else bad(`上传不对：${JSON.stringify(up)}`);
-
-  const escapeUp = await fetch(`${base}/__review/upload?rel=${encodeURIComponent('../../../escaped.png')}`, { method: 'POST', body: Buffer.from([1]) });
-  if (escapeUp.status === 403 && !existsSync(join(sandbox, 'escaped.png'))) ok('上传越界 → 403 且没写出去');
-  else bad(`上传越界没拦住：${escapeUp.status}`);
+  const deniedUp = await fetch(`${base}/__review/upload?rel=shots/denied.png`, { method: 'POST', body: Buffer.from([9, 9, 9]) });
+  if (deniedUp.status === 403 && !existsSync(join(reviewDir, 'shots', 'denied.png'))) {
+    ok('未声明 asset-upload → POST upload 403 拒绝且不落盘');
+  } else bad(`未声明能力的 upload 没拦住：${deniedUp.status}`);
 
   const token1 = (await (await fetch(`${base}/__review/version`)).json()).token;
   await new Promise((r) => setTimeout(r, 20));
@@ -522,6 +518,15 @@ console.log('\n第二个形状的面');
     if (JSON.stringify(caps2.capabilities) === JSON.stringify(['asset-upload'])) {
       ok('声明了宿主做不到的能力 → 交集里没有它（不广告做不到的事）');
     } else bad(`capabilities 交集不对：${JSON.stringify(caps2)}`);
+
+    const up2 = await (await fetch(`${base2}/__review/upload?rel=shots/new.png`, { method: 'POST', body: Buffer.from([9, 9, 9]) })).json();
+    const uploaded2 = join(otherDir, 'shots', 'new.png');
+    if (up2.ok && existsSync(uploaded2) && readFileSync(uploaded2).length === 3) ok('声明了 asset-upload → POST upload 字节落盘');
+    else bad(`声明能力后上传不对：${JSON.stringify(up2)}`);
+
+    const escapeUp2 = await fetch(`${base2}/__review/upload?rel=${encodeURIComponent('../../../escaped.png')}`, { method: 'POST', body: Buffer.from([1]) });
+    if (escapeUp2.status === 403 && !existsSync(join(sandbox, 'escaped.png'))) ok('上传越界 → 403 且没写出去');
+    else bad(`上传越界没拦住：${escapeUp2.status}`);
 
     const state = await (await fetch(`${base2}/state.json`)).json();
     if (state.shots?.[0]?.id === 'shot-03') ok('页面能通过普通 HTTP 取到自己的 state.json（无插件时）');

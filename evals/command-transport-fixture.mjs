@@ -4,9 +4,10 @@ import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from '
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolveCommandProcessor } from '../scripts/lib/review-command.mjs';
+import { resolveBackendManifest } from '../scripts/lib/review-command.mjs';
 
 const SOURCE = fileURLToPath(new URL('../', import.meta.url));
+const STUB_OPS = ['get', 'state', 'save', 'feedback', 'snapshot', 'restore', 'history', 'order'];
 
 // Isolated trusted Skill layout: no test writes to the candidate PPT backend.
 export async function commandFixture(t, { backend = 'stub' } = {}) {
@@ -14,8 +15,18 @@ export async function commandFixture(t, { backend = 'stub' } = {}) {
   t.after(() => rm(base, { recursive: true, force: true }));
   const core = join(base, '00-system', 'planners-review-core');
   await cp(SOURCE, core, { recursive: true });
-  const processor = join(base, '03-design-delivery', 'planners-ppt-hell', 'scripts', 'workbench_store.py');
+  const pptSkill = join(base, '03-design-delivery', 'planners-ppt-hell');
+  const processor = join(pptSkill, 'scripts', 'workbench_store.py');
   await mkdir(dirname(processor), { recursive: true });
+  await writeFile(join(pptSkill, 'review-backend.json'), JSON.stringify({
+    contract: 'review-backend/1',
+    backend_id: 'svg-workbench/1',
+    runner: 'python3',
+    entry: 'scripts/workbench_store.py',
+    args: ['--command-json', '--browser'],
+    model_only_routes: ['checkout', 'resolve', 'add_page', 'delete_page'],
+    max_input_bytes: 16777216,
+  }, null, 2));
   await writeFile(processor, `import json, sys
 from pathlib import Path
 args = sys.argv[1:]
@@ -40,19 +51,18 @@ elif mode == 'timeout':
 elif mode == 'conflict':
     print(json.dumps({'ok': False, 'code': 'conflict', 'error': 'Changed', 'current_revision': 'r_new', 'operation_id': payload.get('operation_id')}))
     sys.exit(1)
+elif payload.get('op') not in ${JSON.stringify(STUB_OPS)}:
+    print(json.dumps({'ok': False, 'code': 'invalid_command', 'error': 'Unknown workbench operation'}))
+    sys.exit(1)
 else:
     print(json.dumps({'ok': True, 'args': args, 'payload': payload}))
 `);
   if (backend === 'candidate') {
-    const latest = await resolveCommandProcessor();
-    if (!latest) throw new Error('Candidate workbench_store.py is required for the integration test');
+    const manifest = resolveBackendManifest('svg-workbench/1');
+    if (!manifest) throw new Error('Candidate svg-workbench/1 backend is required for the integration test');
+    await cp(join(manifest.skillDir, 'review-backend.json'), join(pptSkill, 'review-backend.json'));
+    const latest = manifest.entry;
     await cp(latest, processor);
-    // The candidate store is a *modular* script: it imports sibling modules from
-    // its own scripts directory (`canvas_frame.py` since 2026-10-13). Copying only
-    // the entry file made this fixture die with ModuleNotFoundError on stderr and
-    // an empty stdout, which the host reported as `command_invalid_response` —
-    // a stale fixture that looked like a protocol break. Copy every sibling
-    // top-level Python module so the next split is covered without another edit.
     const from = dirname(latest);
     for (const entry of await readdir(from)) {
       if (!entry.endsWith('.py') || entry === basename(latest)) continue;
