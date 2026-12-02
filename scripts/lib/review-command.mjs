@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -14,6 +15,8 @@ const CATEGORY_DIR_RE = /^\d{2}-/;
 const DEFAULT_MAX_INPUT_BYTES = 16 * 1024 * 1024;
 const OUTPUT_LIMIT = 4 * 1024 * 1024;
 const TIMEOUT_MS = 20000;
+const DEFAULT_WORKER_IDLE_MS = 10 * 60 * 1000;
+const WORKER_SHUTDOWN_GRACE_MS = 1000;
 const failure = (code, error) => ({ ok: false, code, error });
 
 const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -29,54 +32,75 @@ function nnCategoryDirs(parentDir) {
   }
 }
 
+const manifestCache = new Map();
+let trustedRootsCache = null;
+
+function trustedRootsEnvKey() {
+  return [
+    process.env.PLANNERS_REVIEW_SKILL_ROOTS ?? '',
+    process.env.PLANNERS_MODULES_HOME ?? '',
+    process.env.HOME ?? '',
+  ].join('\0');
+}
+
 // Only host-owned trusted installed Skill roots are scanned. Neither surface nor
 // payload may supply an executable path, and surface.projectRoot / surface.dir are never scanned.
-function trustedSkillRoots() {
+function trustedSkillRoots(refresh = false) {
+  const envKey = trustedRootsEnvKey();
+  if (!refresh && trustedRootsCache && trustedRootsCache.key === envKey) {
+    return trustedRootsCache.roots;
+  }
+  let roots;
   if (process.env.PLANNERS_REVIEW_SKILL_ROOTS !== undefined) {
-    return [...new Set(
+    roots = [...new Set(
       process.env.PLANNERS_REVIEW_SKILL_ROOTS
         .split(delimiter)
         .map((s) => s.trim())
         .filter(Boolean),
     )];
-  }
-  const roots = [];
-  if (process.env.PLANNERS_MODULES_HOME?.trim()) {
-    roots.push(process.env.PLANNERS_MODULES_HOME.trim());
-  }
-  const siblingRoot = dirname(CORE_DIR);
-  roots.push(siblingRoot);
-  if (CATEGORY_DIR_RE.test(basename(siblingRoot))) {
-    roots.push(...nnCategoryDirs(dirname(siblingRoot)));
-  }
-  let here = CORE_DIR;
-  for (let depth = 0; depth < 6; depth += 1) {
-    const libraryDir = join(here, '02-skills-library');
-    if (existsSync(libraryDir)) {
-      roots.push(...nnCategoryDirs(libraryDir));
+  } else {
+    const collected = [];
+    if (process.env.PLANNERS_MODULES_HOME?.trim()) {
+      collected.push(process.env.PLANNERS_MODULES_HOME.trim());
     }
-    const parent = dirname(here);
-    if (parent === here) break;
-    here = parent;
+    const siblingRoot = dirname(CORE_DIR);
+    collected.push(siblingRoot);
+    if (CATEGORY_DIR_RE.test(basename(siblingRoot))) {
+      collected.push(...nnCategoryDirs(dirname(siblingRoot)));
+    }
+    let here = CORE_DIR;
+    for (let depth = 0; depth < 6; depth += 1) {
+      const libraryDir = join(here, '02-skills-library');
+      if (existsSync(libraryDir)) {
+        collected.push(...nnCategoryDirs(libraryDir));
+      }
+      const parent = dirname(here);
+      if (parent === here) break;
+      here = parent;
+    }
+    const home = homedir();
+    for (const runtime of ['.codex/skills', '.dsh/skills', '.claude/skills', '.agents/skills', '.gemini/config/skills', '.planners-modules']) {
+      collected.push(join(home, runtime));
+    }
+    roots = [...new Set(collected)];
   }
-  const home = homedir();
-  for (const runtime of ['.codex/skills', '.dsh/skills', '.claude/skills', '.agents/skills', '.gemini/config/skills', '.planners-modules']) {
-    roots.push(join(home, runtime));
-  }
-  return [...new Set(roots)];
+  trustedRootsCache = { key: envKey, roots };
+  return roots;
 }
 
-function loadBackendManifest(skillDir) {
+function loadBackendManifestWithMeta(skillDir) {
   const manifestPath = join(skillDir, MANIFEST_NAME);
   if (!existsSync(manifestPath)) return null;
   let realSkillDir;
   let realManifest;
+  let manifestStat;
   let raw;
   try {
     realSkillDir = realpathSync(skillDir);
     if (!statSync(realSkillDir).isDirectory()) return null;
     realManifest = realpathSync(manifestPath);
-    if (!realManifest.startsWith(realSkillDir + sep) || !statSync(realManifest).isFile()) return null;
+    manifestStat = statSync(realManifest);
+    if (!realManifest.startsWith(realSkillDir + sep) || !manifestStat.isFile()) return null;
     raw = JSON.parse(readFileSync(realManifest, 'utf8'));
   } catch {
     return null;
@@ -97,18 +121,23 @@ function loadBackendManifest(skillDir) {
   if (raw.max_input_bytes !== undefined && (!Number.isInteger(raw.max_input_bytes) || raw.max_input_bytes <= 0)) {
     return null;
   }
+  if (raw.worker_stdio !== undefined && typeof raw.worker_stdio !== 'boolean') {
+    return null;
+  }
 
   let realEntry;
+  let entryStat;
   try {
     const lexicalEntry = resolve(realSkillDir, raw.entry);
     if (!lexicalEntry.startsWith(realSkillDir + sep)) return null;
     realEntry = realpathSync(lexicalEntry);
-    if (!realEntry.startsWith(realSkillDir + sep) || !statSync(realEntry).isFile()) return null;
+    entryStat = statSync(realEntry);
+    if (!realEntry.startsWith(realSkillDir + sep) || !entryStat.isFile()) return null;
   } catch {
     return null;
   }
 
-  return {
+  const manifest = {
     contract: raw.contract,
     backend_id: raw.backend_id,
     runner: raw.runner,
@@ -117,12 +146,59 @@ function loadBackendManifest(skillDir) {
     args: raw.args ?? [],
     modelOnlyRoutes: new Set(raw.model_only_routes),
     maxInputBytes: raw.max_input_bytes ?? DEFAULT_MAX_INPUT_BYTES,
+    workerStdio: raw.worker_stdio === true,
+  };
+  return {
+    manifest,
+    manifestPath: realManifest,
+    mtimeMs: manifestStat.mtimeMs,
+    ctimeMs: manifestStat.ctimeMs,
+    size: manifestStat.size,
+    entryMtimeMs: entryStat.mtimeMs,
+    entrySize: entryStat.size,
   };
 }
 
-export function resolveBackendManifest(backendId) {
+function isCachedManifestFresh(cached) {
+  try {
+    const mStat = statSync(cached.manifestPath);
+    if (!mStat.isFile()) return false;
+    if (mStat.mtimeMs !== cached.mtimeMs || mStat.ctimeMs !== cached.ctimeMs || mStat.size !== cached.size) {
+      return false;
+    }
+    const eStat = statSync(cached.manifest.entry);
+    if (!eStat.isFile()) return false;
+    return eStat.mtimeMs === cached.entryMtimeMs && eStat.size === cached.entrySize;
+  } catch {
+    return false;
+  }
+}
+
+export function invalidateBackendManifestCache(backendId) {
+  trustedRootsCache = null;
+  if (typeof backendId === 'string') {
+    const prefix = `${backendId}\0`;
+    for (const key of manifestCache.keys()) {
+      if (key.startsWith(prefix)) manifestCache.delete(key);
+    }
+    return;
+  }
+  manifestCache.clear();
+}
+
+export function resolveBackendManifest(backendId, options = {}) {
   if (typeof backendId !== 'string' || !BACKEND_ID_RE.test(backendId)) return null;
-  for (const root of trustedSkillRoots()) {
+  const refresh = options?.refresh === true;
+  const roots = trustedSkillRoots(refresh);
+  const cacheKey = `${backendId}\0${roots.join('\0')}`;
+  if (!refresh) {
+    const cached = manifestCache.get(cacheKey);
+    if (cached) {
+      if (isCachedManifestFresh(cached)) return cached.manifest;
+      manifestCache.delete(cacheKey);
+    }
+  }
+  for (const root of roots) {
     let entries;
     try {
       entries = readdirSync(root, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
@@ -137,10 +213,14 @@ export function resolveBackendManifest(backendId) {
       } catch {
         continue;
       }
-      const manifest = loadBackendManifest(skillDir);
-      if (manifest && manifest.backend_id === backendId) return manifest;
+      const loaded = loadBackendManifestWithMeta(skillDir);
+      if (loaded && loaded.manifest.backend_id === backendId) {
+        manifestCache.set(cacheKey, loaded);
+        return loaded.manifest;
+      }
     }
   }
+  manifestCache.delete(cacheKey);
   return null;
 }
 
@@ -148,6 +228,35 @@ export function commandEnabled(data) {
   if (!Array.isArray(data?.capabilities) || !data.capabilities.includes('command')) return false;
   if (typeof data?.command_backend !== 'string' || !BACKEND_ID_RE.test(data.command_backend)) return false;
   return resolveBackendManifest(data.command_backend) !== null;
+}
+
+function isValidReceipt(value) {
+  return Boolean(
+    value && typeof value === 'object' && !Array.isArray(value)
+    && typeof value.ok === 'boolean'
+    && (value.ok || (typeof value.code === 'string' && typeof value.error === 'string'))
+  );
+}
+
+function runnerBin(runner) {
+  return runner === 'node'
+    ? process.execPath
+    : (process.env.PLANNERS_REVIEW_PYTHON || process.env.PYTHON || 'python3');
+}
+
+function surfaceEnvOf(surface, root, dir) {
+  const surfaceFile = typeof surface.file === 'string' ? surface.file : '';
+  const surfaceBase = typeof surface.base === 'string'
+    ? surface.base
+    : (surfaceFile ? dirname(surfaceFile) : dir);
+  const host = typeof surface.host === 'string' && surface.host ? surface.host : 'dsh';
+  return {
+    PLANNERS_PROJECT_ROOT: root,
+    PLANNERS_SURFACE_DIR: dir,
+    PLANNERS_SURFACE_FILE: surfaceFile,
+    PLANNERS_SURFACE_BASE: surfaceBase,
+    PLANNERS_REVIEW_HOST: host,
+  };
 }
 
 function invoke(bin, args, input, { runner = 'python3', env = process.env } = {}) {
@@ -182,8 +291,7 @@ function invoke(bin, args, input, { runner = 'python3', env = process.env } = {}
       let value;
       try { value = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
       catch { return finish(failure('command_invalid_response', 'Command processor did not return JSON')); }
-      if (!value || typeof value !== 'object' || Array.isArray(value) || typeof value.ok !== 'boolean'
-          || (!value.ok && (typeof value.code !== 'string' || typeof value.error !== 'string'))) {
+      if (!isValidReceipt(value)) {
         return finish(failure('command_invalid_response', 'Command processor returned an invalid result envelope'));
       }
       if (code !== 0 && value.ok) return finish(failure('command_exit', 'Command processor exited unsuccessfully'));
@@ -194,19 +302,16 @@ function invoke(bin, args, input, { runner = 'python3', env = process.env } = {}
 }
 
 function buildManifestSpawn(manifest, surface, root, dir) {
-  const surfaceFile = typeof surface.file === 'string' ? surface.file : '';
-  const surfaceBase = typeof surface.base === 'string'
-    ? surface.base
-    : (surfaceFile ? dirname(surfaceFile) : dir);
-  const host = typeof surface.host === 'string' && surface.host ? surface.host : 'dsh';
   const tokens = {
     '{root}': root,
     '{project_root}': root,
     '{dir}': dir,
-    '{surface}': surfaceFile,
-    '{surface_file}': surfaceFile,
-    '{surface_base}': surfaceBase,
-    '{host}': host,
+    '{surface}': typeof surface.file === 'string' ? surface.file : '',
+    '{surface_file}': typeof surface.file === 'string' ? surface.file : '',
+    '{surface_base}': typeof surface.base === 'string'
+      ? surface.base
+      : (typeof surface.file === 'string' && surface.file ? dirname(surface.file) : dir),
+    '{host}': typeof surface.host === 'string' && surface.host ? surface.host : 'dsh',
   };
   const hasExplicitTarget = manifest.args.some((arg) => (
     arg === '--root' || arg.startsWith('--root=')
@@ -223,22 +328,320 @@ function buildManifestSpawn(manifest, surface, root, dir) {
   const spawnArgs = hasExplicitTarget
     ? [manifest.entry, ...expanded]
     : [manifest.entry, '--root', root, ...expanded];
-  const bin = manifest.runner === 'node'
-    ? process.execPath
-    : (process.env.PLANNERS_REVIEW_PYTHON || process.env.PYTHON || 'python3');
+  const bin = runnerBin(manifest.runner);
   const env = {
     ...process.env,
-    PLANNERS_PROJECT_ROOT: root,
-    PLANNERS_SURFACE_DIR: dir,
-    PLANNERS_SURFACE_FILE: surfaceFile,
-    PLANNERS_SURFACE_BASE: surfaceBase,
-    PLANNERS_REVIEW_HOST: host,
+    ...surfaceEnvOf(surface, root, dir),
   };
   return { bin, spawnArgs, env };
 }
 
+const workers = new Map();
+const closingWorkers = new Set();
+
+function resolveWorkerIdleMs(options) {
+  if (Number.isFinite(options?.workerIdleMs) && options.workerIdleMs > 0) {
+    return options.workerIdleMs;
+  }
+  const envRaw = process.env.PLANNERS_REVIEW_WORKER_IDLE_MS;
+  if (envRaw !== undefined && envRaw !== '') {
+    const parsed = Number(envRaw);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return DEFAULT_WORKER_IDLE_MS;
+}
+
+function runnerUnavailableReceipt(runner) {
+  return runner === 'python3'
+    ? failure('python_unavailable', 'Cannot start the configured Python interpreter')
+    : failure('command_unavailable', `Cannot start the configured ${runner} runner`);
+}
+
+function settlePending(entry, outcome) {
+  for (const [id, req] of entry.pending.entries()) {
+    entry.pending.delete(id);
+    clearTimeout(req.timer);
+    req.resolve(outcome);
+  }
+}
+
+function scheduleWorkerIdle(entry) {
+  clearTimeout(entry.idleTimer);
+  entry.idleTimer = null;
+  if (entry.closed || entry.closing || entry.pending.size > 0) return;
+  entry.child.unref?.();
+  entry.idleTimer = setTimeout(() => {
+    entry.idleTimer = null;
+    if (entry.pending.size > 0 || entry.closed || entry.closing) return;
+    closeWorker(entry, 'idle');
+  }, entry.idleMs);
+  entry.idleTimer.unref?.();
+}
+
+function closeWorker(entry, reason = 'shutdown', { graceMs = WORKER_SHUTDOWN_GRACE_MS } = {}) {
+  if (entry.closePromise) return entry.closePromise;
+  entry.closing = true;
+  entry.closeReason = reason;
+  clearTimeout(entry.idleTimer);
+  entry.idleTimer = null;
+  if (workers.get(entry.key) === entry) workers.delete(entry.key);
+
+  if (entry.pending.size > 0) {
+    settlePending(entry, {
+      __unexpectedExit: false,
+      receipt: failure('worker_shutdown', 'Command worker shut down'),
+    });
+  }
+
+  if (entry.closed || entry.child.exitCode !== null || entry.child.signalCode !== null) {
+    entry.closed = true;
+    return Promise.resolve();
+  }
+
+  const keepAlive = reason !== 'idle';
+  if (keepAlive) entry.child.ref?.();
+
+  entry.closePromise = new Promise((done) => {
+    let settled = false;
+    let termTimer = null;
+    let killTimer = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(termTimer);
+      clearTimeout(killTimer);
+      entry.closed = true;
+      done();
+    };
+    entry.child.once('close', finish);
+    try {
+      entry.child.stdin?.end();
+    } catch { /* ignore */ }
+    termTimer = setTimeout(() => {
+      if (settled) return;
+      try { entry.child.kill('SIGTERM'); } catch { /* ignore */ }
+      killTimer = setTimeout(() => {
+        if (settled) return;
+        try { entry.child.kill('SIGKILL'); } catch { finish(); }
+      }, Math.min(500, graceMs));
+      if (!keepAlive) killTimer.unref?.();
+    }, graceMs);
+    if (!keepAlive) termTimer.unref?.();
+  });
+  closingWorkers.add(entry.closePromise);
+  entry.closePromise.finally(() => closingWorkers.delete(entry.closePromise));
+  return entry.closePromise;
+}
+
+function failAllAndKill(entry, receipt) {
+  entry.closing = true;
+  clearTimeout(entry.idleTimer);
+  entry.idleTimer = null;
+  if (workers.get(entry.key) === entry) workers.delete(entry.key);
+  settlePending(entry, { __unexpectedExit: false, receipt });
+  if (!entry.closed) {
+    try { entry.child.kill('SIGKILL'); } catch { /* ignore */ }
+  }
+}
+
+function handleWorkerLine(entry, line) {
+  let msg;
+  try {
+    msg = JSON.parse(line);
+  } catch {
+    failAllAndKill(entry, failure('command_invalid_response', 'Command processor did not return JSON'));
+    return;
+  }
+  if (!isPlainObject(msg) || typeof msg.id !== 'string' || !msg.id) {
+    failAllAndKill(entry, failure('command_invalid_response', 'Command processor returned an invalid worker message'));
+    return;
+  }
+  const req = entry.pending.get(msg.id);
+  if (!req) return;
+  entry.pending.delete(msg.id);
+  clearTimeout(req.timer);
+  if (entry.pending.size === 0 && !entry.closing && !entry.closed) {
+    scheduleWorkerIdle(entry);
+  }
+  if (!isValidReceipt(msg.receipt)) {
+    req.resolve({
+      __unexpectedExit: false,
+      receipt: failure('command_invalid_response', 'Command processor returned an invalid result envelope'),
+    });
+    return;
+  }
+  req.resolve({ __unexpectedExit: false, receipt: msg.receipt });
+}
+
+function spawnWorker(key, manifest, root, browser, idleMs) {
+  const bin = runnerBin(manifest.runner);
+  const spawnArgs = [manifest.entry, '--root', root, '--worker-stdio', ...(browser ? ['--browser'] : [])];
+  const env = { ...process.env, PLANNERS_PROJECT_ROOT: root };
+  const child = spawn(bin, spawnArgs, { shell: false, env, stdio: ['pipe', 'pipe', 'pipe'] });
+
+  const entry = {
+    key,
+    backendId: manifest.backend_id,
+    root,
+    browser,
+    runner: manifest.runner,
+    entry: manifest.entry,
+    bin,
+    child,
+    pending: new Map(),
+    stdoutBuffer: '',
+    stdoutBytes: 0,
+    idleTimer: null,
+    idleMs,
+    closed: false,
+    closing: false,
+    closeReason: null,
+    closePromise: null,
+    spawnError: null,
+  };
+
+  child.on('error', () => {
+    entry.spawnError = true;
+    entry.closed = true;
+    clearTimeout(entry.idleTimer);
+    entry.idleTimer = null;
+    if (workers.get(key) === entry) workers.delete(key);
+    settlePending(entry, {
+      __unexpectedExit: false,
+      receipt: runnerUnavailableReceipt(entry.runner),
+    });
+  });
+
+  child.stdin.on('error', () => { /* close/write callback settles pending requests */ });
+  child.stderr.on('data', () => { /* drain stderr so child never blocks on pipe buffer */ });
+
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    entry.stdoutBytes += Buffer.byteLength(chunk, 'utf8');
+    if (entry.stdoutBytes > OUTPUT_LIMIT) {
+      failAllAndKill(entry, failure('command_output_limit', 'Command processor output is too large'));
+      return;
+    }
+    entry.stdoutBuffer += chunk;
+    let nl;
+    while ((nl = entry.stdoutBuffer.indexOf('\n')) !== -1) {
+      const line = entry.stdoutBuffer.slice(0, nl);
+      entry.stdoutBuffer = entry.stdoutBuffer.slice(nl + 1);
+      entry.stdoutBytes = Buffer.byteLength(entry.stdoutBuffer, 'utf8');
+      if (!line.trim()) continue;
+      handleWorkerLine(entry, line);
+    }
+  });
+
+  child.on('close', () => {
+    entry.closed = true;
+    clearTimeout(entry.idleTimer);
+    entry.idleTimer = null;
+    if (workers.get(key) === entry) workers.delete(key);
+    if (entry.pending.size > 0) {
+      if (entry.spawnError) {
+        settlePending(entry, { __unexpectedExit: false, receipt: runnerUnavailableReceipt(entry.runner) });
+      } else if (entry.closeReason === 'shutdown') {
+        settlePending(entry, { __unexpectedExit: false, receipt: failure('worker_shutdown', 'Command worker shut down') });
+      } else {
+        settlePending(entry, {
+          __unexpectedExit: true,
+          receipt: failure('command_invalid_response', 'Command processor did not return JSON'),
+        });
+      }
+    }
+  });
+
+  return entry;
+}
+
+function sendWorkerRequest(entry, requestEnv, payload, { timeoutMs = TIMEOUT_MS } = {}) {
+  return new Promise((resolveReq) => {
+    if (entry.closed || entry.closing || !entry.child.stdin || entry.child.stdin.destroyed || !entry.child.stdin.writable) {
+      resolveReq({
+        __unexpectedExit: true,
+        receipt: failure('command_invalid_response', 'Command worker stdin is closed'),
+      });
+      return;
+    }
+
+    clearTimeout(entry.idleTimer);
+    entry.idleTimer = null;
+    entry.child.ref?.();
+
+    const id = randomUUID();
+    const timer = setTimeout(() => {
+      if (!entry.pending.has(id)) return;
+      entry.pending.delete(id);
+      resolveReq({ __unexpectedExit: false, receipt: failure('command_timeout', 'Command processor timed out') });
+      failAllAndKill(entry, failure('command_invalid_response', 'Command worker terminated after timeout'));
+    }, timeoutMs);
+
+    entry.pending.set(id, { resolve: resolveReq, timer });
+
+    let line;
+    try {
+      line = JSON.stringify({ id, env: requestEnv, payload }) + '\n';
+    } catch {
+      entry.pending.delete(id);
+      clearTimeout(timer);
+      if (entry.pending.size === 0 && !entry.closing && !entry.closed) scheduleWorkerIdle(entry);
+      resolveReq({ __unexpectedExit: false, receipt: failure('command_shape', 'Command must be JSON serializable') });
+      return;
+    }
+
+    entry.child.stdin.write(line, (err) => {
+      if (err && entry.pending.has(id)) {
+        entry.pending.delete(id);
+        clearTimeout(timer);
+        if (workers.get(entry.key) === entry) workers.delete(entry.key);
+        resolveReq({
+          __unexpectedExit: true,
+          receipt: failure('command_invalid_response', 'Command processor did not return JSON'),
+        });
+      }
+    });
+  });
+}
+
+async function runWorkerCommand(manifest, surface, root, dir, payload, options = {}) {
+  const browser = options?.browser !== false;
+  const idleMs = resolveWorkerIdleMs(options);
+  const timeoutMs = Number.isFinite(options?.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : TIMEOUT_MS;
+  const key = `${manifest.backend_id}\0${root}\0${browser ? '1' : '0'}`;
+  const requestEnv = surfaceEnvOf(surface, root, dir);
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let entry = workers.get(key);
+    if (entry && (entry.closed || entry.closing || entry.entry !== manifest.entry || entry.runner !== manifest.runner)) {
+      if (!entry.closed && !entry.closing) await closeWorker(entry, 'replaced');
+      entry = null;
+    }
+    const reused = Boolean(entry);
+    if (!entry) {
+      entry = spawnWorker(key, manifest, root, browser, idleMs);
+      workers.set(key, entry);
+    } else {
+      entry.idleMs = idleMs;
+    }
+
+    const outcome = await sendWorkerRequest(entry, requestEnv, payload, { timeoutMs });
+    if (outcome.__unexpectedExit && reused && attempt === 0) {
+      continue;
+    }
+    return outcome.receipt;
+  }
+  return failure('command_invalid_response', 'Command processor did not return JSON');
+}
+
+export async function shutdownWorkers({ graceMs = WORKER_SHUTDOWN_GRACE_MS } = {}) {
+  const active = [...workers.values()];
+  const pendingCloses = active.map((entry) => closeWorker(entry, 'shutdown', { graceMs }));
+  await Promise.all([...closingWorkers, ...pendingCloses]);
+}
+
 /** Browser-only transport. Models must use the backend CLI directly. */
-export async function runBrowserCommand(surface, payload) {
+export async function runBrowserCommand(surface, payload, options = {}) {
   if (!commandEnabled(surface?.data)) return failure('command_not_enabled', 'Surface has no supported command capability/backend');
   if (!isPlainObject(payload)) return failure('command_shape', 'Command must be a JSON object');
 
@@ -286,6 +689,9 @@ export async function runBrowserCommand(surface, payload) {
         || (dir !== root && !dir.startsWith(root + sep))) throw new Error();
   } catch { return failure('command_project_root', 'Surface project_root/dir must resolve to contained absolute directories'); }
 
+  if (manifest.workerStdio) {
+    return runWorkerCommand(manifest, surface, root, dir, payload, options);
+  }
   const { bin, spawnArgs, env } = buildManifestSpawn(manifest, surface, root, dir);
   return invoke(bin, spawnArgs, input, { runner: manifest.runner, env });
 }

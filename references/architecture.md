@@ -28,7 +28,7 @@ review-bridge.js ──┘
 
 ### 独立命令后端的接入方式（`review-backend.json`）
 
-各工作台 Skill（例如 `planners-doc-workbench` 的 `doc-workbench/1` 与 `planners-ppt-hell` 的 `svg-workbench/1`）在各自根目录提供 `review-backend.json`（`review-backend/1`），声明 `backend_id`、`runner`、`entry`（规范路径必须落在声明 Skill 自身目录内）、`args`、`model_only_routes` 与 `max_input_bytes`。`review-command.mjs` 仅扫描受信安装根发现这些清单，并在 `runBrowserCommand` 执行前拦截 `model_only_routes`、非人工 `author` 与路径/执行参数覆写。
+各工作台 Skill（例如 `planners-md` 的 `planners-md/1` 与 `planners-ppt-hell` 的 `svg-workbench/1`）在各自根目录提供 `review-backend.json`（`review-backend/1`），声明 `backend_id`、`runner`、`entry`（规范路径必须落在声明 Skill 自身目录内）、`args`、`model_only_routes` 与 `max_input_bytes`。`review-command.mjs` 仅扫描受信安装根发现这些清单，并在 `runBrowserCommand` 执行前拦截 `model_only_routes`、非人工 `author` 与路径/执行参数覆写。
 
 ### 为什么生命周期是 Node，而不是 Python
 
@@ -89,7 +89,7 @@ review-bridge.js ──┘
 
 ## 退役
 
-- `doc-workbench/1` 迁出至独立 Skill `00-system/planners-doc-workbench`（2026-11）：旧手写 `contenteditable` 前端、工作台内核、旧 `planners-doc` 契约与 `/1`→`/2` 迁移器已从 `planners-review-core` 移除，底座只保留基于位置信任 `review-backend.json` 的命令传输。
+- 通用 Markdown 编辑已独立为 `00-system/planners-md`（`planners-md/1`，原 `00-system/planners-doc-workbench` 已归档至 `_archive/skills-retired-2026-12-02/`）：旧手写 `contenteditable` 前端、工作台内核、旧 `planners-doc` 契约与 `/1`→`/2` 迁移器已从 `planners-review-core` 移除，底座只保留基于位置信任 `review-backend.json` 的命令传输。
 - `content-workbench/1`（2026-11-21 退役）：前代按页指纹的 `render-content-review.mjs` / `content-workbench.mjs` / `content-snapshot.mjs` 已退役。
 - `review-surface/1.0.0`（2026-09-26 退役）：它试图让宿主理解审阅语义（`unit` / `version` / `decisions` / `required_decisions` / `assets`），与"能力、内容、文件结构归 Skill"的裁定相悖。归档在 `_archive/review-surface-1.0.0-retired-2026-09-26/`。
 

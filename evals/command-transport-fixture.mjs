@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -65,7 +65,12 @@ else:
     await cp(latest, processor);
     const from = dirname(latest);
     for (const entry of await readdir(from)) {
-      if (!entry.endsWith('.py') || entry === basename(latest)) continue;
+      if (entry === basename(latest)) continue;
+      if (entry === 'lib') {
+        await cp(join(from, 'lib'), join(dirname(processor), 'lib'), { recursive: true });
+        continue;
+      }
+      if (!entry.endsWith('.py')) continue;
       await cp(join(from, entry), join(dirname(processor), entry));
     }
   }

@@ -19,7 +19,7 @@ import { createServer } from 'node:http';
 import { basename, dirname, extname, isAbsolute, join, normalize, resolve, sep } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { commandEnabled, runBrowserCommand } from './lib/review-command.mjs';
+import { commandEnabled, runBrowserCommand, shutdownWorkers } from './lib/review-command.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const VALIDATOR = join(HERE, 'validate-surface.mjs');
@@ -393,9 +393,8 @@ const server = createServer(async (req, res) => {
       }
       if (url.startsWith('/__review/version')) return json(res, 200, { token: versionToken() });
       if (url.startsWith('/__review/shutdown')) {
-        appendDiag('shutdown', 'requested via /__review/shutdown');
         json(res, 200, { ok: true });
-        return setTimeout(() => process.exit(0), 50);
+        return setTimeout(() => shutdownWithReason('shutdown', 'requested via /__review/shutdown', 0), 20);
       }
       if (url.startsWith('/__review/write') && req.method === 'POST') {
         if (FEEDBACK === null) return json(res, 409, { ok: false, error: '这个面没有 feedback 文件（surface 里没写 feedback）' });
@@ -624,11 +623,18 @@ function shutdownWithReason(event, detail, exitCode = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
   appendDiag(event, detail);
-  server.close(() => process.exit(exitCode));
+  const closeServer = new Promise((done) => server.close(done));
   server.closeAllConnections?.();
-  const force = setTimeout(() => process.exit(exitCode), 500);
+  const force = setTimeout(() => process.exit(exitCode), 1000);
   force.unref?.();
+  Promise.allSettled([closeServer, shutdownWorkers({ graceMs: 300 })]).then(() => {
+    process.exit(exitCode);
+  });
 }
+
+server.on('close', () => {
+  void shutdownWorkers({ graceMs: 300 });
+});
 
 const idleTimer = setInterval(() => {
   if (Date.now() - lastTouch > idleMs) {
@@ -660,7 +666,7 @@ process.on('unhandledRejection', (reason) => {
 });
 process.on('uncaughtException', (error) => {
   appendDiag('uncaughtException', error);
-  process.exit(1);
+  shutdownWorkers({ graceMs: 200 }).finally(() => process.exit(1));
 });
 
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {

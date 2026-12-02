@@ -14,7 +14,7 @@
 
 ### 对普通用户：两件立刻能用上的事
 
-1. **没有装 DSH，其他 Skill 的可视化审阅页也能照常打开**：像 `planners-doc-workbench` 的文字工作台（服务 `planners-proposal` / `planners-bypage`）、`planners-ppt-hell` 的返修工作台、`video-craft` 的成片时间轴审阅（上游由 `video-manager` 统筹建档交接），背后全都依靠本底座在**没有 DSH 时本地拉起浏览器宿主**，审完保存再回对话继续即可。
+1. **没有装 DSH，其他 Skill 的可视化审阅页也能照常打开**：像 `planners-md` 的通用 Markdown 编辑器（承接 `planners-proposal` / `planners-bypage` / `editor`）、`planners-ppt-hell` 的返修工作台、`video-craft` 的成片时间轴审阅（上游由 `video-manager` 统筹建档交接），背后全都依靠本底座在**没有 DSH 时本地拉起浏览器宿主**，审完保存再回对话继续即可。
 2. **给任意现成 HTML 网页一键加“直接改字 + 圈选批注”**（`open-artifact.mjs`）：手里有一份生成好的网页、报告或原型 HTML，一条命令就能加上批注栏——直接在网页正文改字、点选某个元素、框选一块区域并写批注，完全不用改动原 HTML 代码一字节，改完把批注 JSON 丢给 Agent 返修。
 
 ```text
@@ -24,7 +24,7 @@
 
 ### 哪些 Skill 依赖本底座？
 
-`planners-doc-workbench` · `planners-proposal` · `planners-bypage` · `planners-ppt-hell` · `video-craft` · `editor`（使用上述 Skill 时一般会自动拉取本底座，无需单独操心；视频制片总控由 `video-manager` 统筹上游交接）。
+`planners-md` · `planners-proposal` · `planners-bypage` · `planners-ppt-hell` · `video-craft` · `editor`（使用上述 Skill 时一般会自动拉取本底座，无需单独操心；视频制片总控由 `video-manager` 统筹上游交接）。
 
 *(定性/定量分析 `planners-quali-box` 与 `planners-quanti-box` 不走审阅面，直接在对话确认方案。)*
 
@@ -71,7 +71,7 @@ node scripts/review-host.mjs start path/to/review-surface.json
 
 ## 接驳独立命令后端（`review-backend.json`）
 
-持续保存与并发工作台（如 [`planners-doc-workbench`](../planners-doc-workbench/README.md) 的 `doc-workbench/1` 与 `planners-ppt-hell` 的 `svg-workbench/1`）各自作为独立 Skill 存在，在根目录放置 `review-backend.json`（`review-backend/1`）。本底座仅扫描已安装受信 Skill 目录自动发现并转交受限浏览器命令，不在公共协议层内嵌具体业务工作台代码。
+持续保存与并发工作台（如 [`planners-md`](../planners-md/README.md) 的 `planners-md/1` 与 `planners-ppt-hell` 的 `svg-workbench/1`）各自作为独立 Skill 存在，在根目录放置 `review-backend.json`（`review-backend/1`）。本底座仅扫描已安装受信 Skill 目录自动发现并转交受限浏览器命令，不在公共协议层内嵌具体业务工作台代码。
 
 ---
 
@@ -83,7 +83,7 @@ node scripts/review-host.mjs start path/to/review-surface.json
 1. **准备审阅页面目录**：入口 HTML 推荐保留裸标记 `{{REVIEW_BRIDGE}}` 独占一行（允许省略以兼容普通 HTML 产物——两个宿主都会兜底追加到 `</body>` 前，仅校验器给出 `bridge_placeholder_absent` 警告；不要写进 `<script src>` 或 `<script>` 标签内，免得替换嵌套破损）。也不要在页面目录复制 `review-bridge.js`。
 2. **编写 `review-surface.json`**：遵循 `contracts/review-surface.schema.json`（**7 个必填字段 + 7 个可选字段**，宿主只读契约字段，不解释任何业务审阅语义）：
    - **必填 7 项**：`contract_version`（`"review-surface/2.0.0"`）、`id`（`<skill>/<面>`，同一对话按 `id` 复用/刷新标签）、`title`、`project_root`、`dir`、`entry`、`wake`（`mode`: `queue | steer` + `text`）。
-   - **可选 7 项**：`description`、`feedback`（提交落盘路径，省略则只靠 `wake` 回传）、`draft`（未提交草稿恢复文件）、`watch`（监听元数据变更推 `review/changed`）、`annotate`（`true` 时注入 `assets/annotate/annotate.js` 产 `artifact-annotations/1`）、`command_backend`（`svg-workbench/1` 或 `doc-workbench/1`）、`capabilities`。
+   - **可选 7 项**：`description`、`feedback`（提交落盘路径，省略则只靠 `wake` 回传）、`draft`（未提交草稿恢复文件）、`watch`（监听元数据变更推 `review/changed`）、`annotate`（`true` 时注入 `assets/annotate/annotate.js` 产 `artifact-annotations/1`）、`command_backend`（`svg-workbench/1` 或 `planners-md/1`）、`capabilities`。
 3. **页面调用桥接口**：
    ```js
    const review = await ReviewBridge.connect()

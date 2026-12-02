@@ -25,7 +25,7 @@ only when a valid `review-backend.json` (`review-backend/1`) manifest for that
 requires a Core bridge and shared runner that both provide command; older
 installations do not advertise it.
 
-Backends such as `doc-workbench/1` (`planners-doc-workbench`) and
+Backends such as `planners-md/1` (`planners-md`) and
 `svg-workbench/1` (`planners-ppt-hell`) live in their own Skills and declare a
 root `review-backend.json` (`contract: "review-backend/1"`, `backend_id`,
 `runner` `'node'|'python3'`, `entry` contained inside the declaring Skill's
@@ -54,10 +54,35 @@ The command JSON goes to stdin unchanged. Root is resolved from the loaded
 surface file, made absolute/canonical and checked to contain `surface.dir`.
 Command-level path/executable/root overrides are rejected.
 
+### Discovery Caching & Lazy `worker_stdio` Transport
+
+`scripts/lib/review-command.mjs` caches `resolveBackendManifest()` by
+`(backendId, trustedRootSet)` and verifies the resolved manifest/entry file
+stats (`mtimeMs`/`ctimeMs`/`size`), avoiding repeated synchronous directory
+scans on every request (`invalidateBackendManifestCache()` clears the cache).
+
+When a backend manifest sets `"worker_stdio": true`, `runBrowserCommand` spawns
+one lazy long-lived stdio NDJSON worker per `(backendId, canonical projectRoot,
+browser)` instead of cold-starting a process per request:
+
+```text
+<backend runner> <manifest.entry> --root <canonical surface.project_root> --worker-stdio [--browser]
+```
+
+Each request is sent as a JSON line `{ "id": "...", "env": { ... }, "payload": { ... } }`
+on stdin (carrying `PLANNERS_PROJECT_ROOT`, `PLANNERS_SURFACE_DIR`,
+`PLANNERS_SURFACE_FILE`, `PLANNERS_SURFACE_BASE`, and `PLANNERS_REVIEW_HOST`),
+and the worker replies with `{ "id": "...", "receipt": { ... } }` on stdout.
+Idle workers exit gracefully via stdin EOF after 10 minutes by default
+(`PLANNERS_REVIEW_WORKER_IDLE_MS`), auto-respawn and retry once if a reused
+worker crashes unexpectedly, and are explicitly drained on host exit via
+`shutdownWorkers()`. Backends without `worker_stdio: true` retain the one-shot
+`--command-json` fallback.
+
 ## Browser Calls
 
 Payloads depend on the declared backend (for instance `{op, ...}` for
-`svg-workbench/1` or `{route, body}` for `doc-workbench/1`):
+`svg-workbench/1` or `{route, body}` for `planners-md/1`):
 
 ```js
 const review = await ReviewBridge.connect();
@@ -148,5 +173,5 @@ The transport and discovery suites create isolated trusted Skill layouts and
 temporary mock/stateful backends inside each test, so `planners-review-core`
 validates standalone with zero dependency on downstream Skills. Local suites
 need loopback-listen permission. Integration against live DSH Review Dock runs
-in `dsh-review-dock` (`npm test`), and downstream backend integration (`doc-workbench/1`,
-`svg-workbench/1`) lives in `planners-doc-workbench` and `planners-ppt-hell`.
+in `dsh-review-dock` (`npm test`), and downstream backend integration (`planners-md/1`,
+`svg-workbench/1`) lives in `planners-md` and `planners-ppt-hell`.
