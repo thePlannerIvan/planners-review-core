@@ -85,7 +85,7 @@ if (doc !== null) {
   const KNOWN_CAPABILITIES = ['asset-upload', 'draft', 'command'];
   if (doc.command_backend !== undefined
       && (typeof doc.command_backend !== 'string' || !/^[a-z0-9-]+\/[0-9]+$/.test(doc.command_backend))) {
-    err('command_backend', 'command_backend must match ^[a-z0-9-]+/[0-9]+$ (e.g. svg-workbench/1)');
+    err('command_backend', 'command_backend must match ^[a-z0-9-]+/[0-9]+$ (e.g. planners-board/1)');
   }
   if (Array.isArray(doc.capabilities) && doc.capabilities.includes('command') && doc.command_backend === undefined) {
     warn('command_backend_missing', 'command capability has no command_backend; hosts will not advertise it');

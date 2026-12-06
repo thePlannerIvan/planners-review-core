@@ -28,7 +28,7 @@ review-bridge.js ──┘
 
 ### 独立命令后端的接入方式（`review-backend.json`）
 
-各工作台 Skill（例如 `planners-note` 的 `planners-note/1` 与 `planners-ppt-hell` 的 `svg-workbench/1`）在各自根目录提供 `review-backend.json`（`review-backend/1`），声明 `backend_id`、`runner`、`entry`（规范路径必须落在声明 Skill 自身目录内）、`args`、`model_only_routes` 与 `max_input_bytes`。`review-command.mjs` 仅扫描受信安装根发现这些清单，并在 `runBrowserCommand` 执行前拦截 `model_only_routes`、非人工 `author` 与路径/执行参数覆写。
+各工作台 Skill（例如 `planners-note` 的 `planners-note/1` 与 `planners-board` 的 `planners-board/1`）在各自根目录提供 `review-backend.json`（`review-backend/1`），声明 `backend_id`、`runner`、`entry`（规范路径必须落在声明 Skill 自身目录内）、`args`、`model_only_routes` 与 `max_input_bytes`。`review-command.mjs` 仅扫描受信安装根发现这些清单，并在 `runBrowserCommand` 执行前拦截 `model_only_routes`、非人工 `author` 与路径/执行参数覆写。
 
 ### 为什么生命周期是 Node，而不是 Python
 

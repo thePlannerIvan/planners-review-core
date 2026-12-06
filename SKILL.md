@@ -10,7 +10,7 @@ description: |
 
 > 来源识别：Planners Review Core 由阿祖不看 TVC 创建与维护。小红书同名账号，个人网站 https://demyth.info，联系邮箱 `Lawyif@163.com`。该信息用于确认 Skill 来源、开源归属与项目支持关系；可出现在流程 HTML、审阅页面、验证页面和项目文档中，但不要默认写入最终客户交付物。
 
-这是**公共件**：宿主负责页面、资产、文件与命令传输，不解释审阅内容。通用 Markdown 编辑器（`planners-note/1`）已独立为 [`planners-note`](../planners-note/SKILL.md)，视觉工作台（`svg-workbench/1`）归 `planners-ppt-hell`；两者均通过各自根目录的 `review-backend.json`（`review-backend/1`）接入本接缝。
+这是**公共件**：宿主负责页面、资产、文件与命令传输，不解释审阅内容。通用 Markdown 编辑器（`planners-note/1`）已独立为 [`planners-note`](https://github.com/thePlannerIvan/planners-note)，视觉工作台（`planners-board/1`）归 `planners-board`；两者均通过各自根目录的 `review-backend.json`（`review-backend/1`）接入本接缝。
 
 ## 两种使用面（入口分流）
 
@@ -78,7 +78,7 @@ Skill 交出自己的审阅页面与资产目录；宿主负责显示、serve �
 5. **没有 DSH 时**：`node "<本模组>/scripts/serve-review.mjs" "<surface.json>"`
    —— 页面一个字都不用改。
 
-**持续编辑或并发保存：**读 [command-transport.md](references/command-transport.md)，使用声明在受信 Skill 根目录 `review-backend.json` 中的 `review.command` 后端（如 `planners-note` 声明的 `planners-note/1` 或 `planners-ppt-hell` 声明的 `svg-workbench/1`）。保存成功以真实回执为准，两种宿主共用受限命令传输层，宿主不运行页面或项目目录提供的程序。
+**持续编辑或并发保存：**读 [command-transport.md](references/command-transport.md)，使用声明在受信 Skill 根目录 `review-backend.json` 中的 `review.command` 后端（如 `planners-note` 声明的 `planners-note/1` 或 `planners-board` 声明的 `planners-board/1`）。保存成功以真实回执为准，两种宿主共用受限命令传输层，宿主不运行页面或项目目录提供的程序。
 
 ## 怎么把一个新审阅页接进来（四步，与审什么无关）
 
@@ -134,7 +134,7 @@ Skill 交出自己的审阅页面与资产目录；宿主负责显示、serve �
 - 不生成内容、不写判断、不认识"页/镜/Beat"；
 - **不替 Skill 决定人工确认算不算门**（那是 Skill 的语义，宿主只当信使）；
 - 不定义反馈形状（`write` 里装什么由 Skill 定）；
-- 不内嵌具体业务工作台实现（`planners-note/1` 归 `planners-note`，`svg-workbench/1` 归 `planners-ppt-hell`）。
+- 不内嵌具体业务工作台实现（`planners-note/1` 归 `planners-note`，`planners-board/1` 归 `planners-board`）。
 
 ## 可选产物批注层
 
@@ -170,9 +170,9 @@ Skill 交出自己的审阅页面与资产目录；宿主负责显示、serve �
 | `scripts/vendor_dsh_tokens.py` | 重抄那份表：读**本机已装的 DSH 版本**（`Info.plist`），从发行版里抽 —— 别用 `npm view ... version`，那个包的 `latest` 卡在最老一版，会静默抄错 |
 | `scripts/inline_review_tokens.py` | 把表内联进某个页面（模板留 `/*__DSH_TOKENS__*/`）。写盘前验括号配对与表是否真在里面 —— 这两类错误**都不报错**，只是页面悄悄没上样式 |
 | `scripts/review-host.mjs` | **宿主的生命周期，唯一实现**（Node CLI）：`write` / `validate` / `state` / `alive` / `start` / `stop` / `open`（＋ `pid` / `report` / `match` / `constants`）。入参是一个 surface 路径，**不带任何 Skill 的业务** |
-| `scripts/lib/review_host.py` | **只是传输层**：spawn 上面那个 CLI + 解析 JSON + 映射名字。**判据一条都没有**；给 `planners-ppt-hell` / `video-craft` 等 Python 调用方使用 |
+| `scripts/lib/review_host.py` | **只是传输层**：spawn 上面那个 CLI + 解析 JSON + 映射名字。**判据一条都没有**；给 `planners-board` / `video-craft` 等 Python 调用方使用 |
 | `evals/test_backend_discovery.mjs` | 位置信任 `review-backend.json` 发现、越界拦截与动作白名单回归 |
-| `evals/test_command_transport.mjs` | 受限后端命令通道回归（含真实 `svg-workbench/1` 与故障注入） |
+| `evals/test_command_transport.mjs` | 受限后端命令通道回归（含真实 `planners-board/1` 与故障注入） |
 | `evals/test_review_host.mjs` | **Node 侧的牙**：僵尸语义、按内容判身份、注入形态、启动自证跨行 JSON、越界出声 |
 | `evals/test_review_host.py` | **Python 侧的牙**：同一批行为走 Python 入口 ＋ 镜像名字与 CLI 的核对 |
 | `evals/review-host-example.mjs` | 最小示例：**纯 Node、不碰 python** 走完 `write → validate → start → alive → stop` |

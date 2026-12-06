@@ -1,116 +1,103 @@
 # Planners Review Core
 
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-2563eb)](LICENSE)
-[![Contract](https://img.shields.io/badge/contract-review--surface%2F2.0.0-0f766e)](contracts/review-surface.schema.json)
 [![Node](https://img.shields.io/badge/node-%3E%3D20-339933)](https://nodejs.org)
+[![Tests](https://github.com/thePlannerIvan/planners-review-core/actions/workflows/validate.yml/badge.svg)](https://github.com/thePlannerIvan/planners-review-core/actions/workflows/validate.yml)
 
-**一套让 AI 交付“先经过人类网页点选/修改/确认、再继续往下跑”的公共底座——在 DSH 侧栏和普通浏览器里都能无缝使用，还支持对任意现成 HTML 一条命令加上直接批注功能。**
+**让 AI 的中间成果先弹出网页由你直接修改、圈选和拍板，再继续往下跑——同时支持任意现成 HTML 网页“不改一行源码、一键加上直接改字与框选批注栏”。**
 
 > 作者：阿祖不看 TVC（小红书同名）· [demyth.info](https://demyth.info) · [Lawyif@163.com](mailto:Lawyif@163.com)
 
 ---
 
-## 一句话看懂：对普通用户 vs 对 Skill 作者各自有什么用
+## 一句话看懂：它帮你做什么
 
-### 对普通用户：两件立刻能用上的事
+平时让 AI 写网页、做报告或画图，最头疼的是“只能靠打字形容哪里要改”（例如“第三行左边那个蓝框往右挪一点”），或者没有桌面端侧栏插件时，交互审阅页面根本打不开。
 
-1. **没有装 DSH，其他 Skill 的可视化审阅页也能照常打开**：像 `planners-note` 的通用 Markdown 编辑器（承接 `planners-proposal` / `planners-bypage` / `editor`）、`planners-ppt-hell` 的返修工作台、`video-craft` 的成片时间轴审阅（上游由 `video-manager` 统筹建档交接），背后全都依靠本底座在**没有 DSH 时本地拉起浏览器宿主**，审完保存再回对话继续即可。
-2. **给任意现成 HTML 网页一键加“直接改字 + 圈选批注”**（`open-artifact.mjs`）：手里有一份生成好的网页、报告或原型 HTML，一条命令就能加上批注栏——直接在网页正文改字、点选某个元素、框选一块区域并写批注，完全不用改动原 HTML 代码一字节，改完把批注 JSON 丢给 Agent 返修。
+**Planners Review Core** 同时解决了这两件事：
 
 ```text
-有 DSH（配合 dsh-review-dock 插件） → 直接嵌进 DSH 右侧栏原生标签页，点提交自动唤醒对话
-没有 DSH（纯命令行 / Codex / Claude）→ 本底座自动在 127.0.0.1 起本地网页，审完落盘后在对话里说一声继续
+场景 A · 作为公共审阅底座（给其它 Skill 自动铺路）
+  有 DSH 侧栏插件 → 审阅页直接嵌进 DSH 右侧栏，点提交自动唤醒对话
+  无插件任意平台  → 自动在本机启动本地网页服务，你在浏览器改完回对话说一声即可
+
+场景 B · 给任意现成 HTML 网页一键加空间批注（零改动原文件）
+  手里的报告 / 原型 / 落地页 HTML
+    → 生成配套批注配置（原 HTML 一字节不动）
+    → 在网页里直接改字、点选元素、框选区域或划词写批注
+    → 导出结构化批注清单，交给 AI 精准返修
 ```
 
-### 哪些 Skill 依赖本底座？
-
-`planners-note` · `planners-proposal` · `planners-bypage` · `planners-ppt-hell` · `video-craft` · `editor`（使用上述 Skill 时一般会自动拉取本底座，无需单独操心；视频制片总控由 `video-manager` 统筹上游交接）。
-
-*(定性/定量分析 `planners-quali-box` 与 `planners-quanti-box` 不走审阅面，直接在对话确认方案。)*
+- **跨平台零门槛**：无论你用 Claude Code、Codex、Antigravity 还是 Cursor，没有 DSH 插件也能自动在本地浏览器打开完整交互审阅面。
+- **暗色模式自动同步**：跟随系统深色模式或 DSH 宿主的明暗主题自动切换，无需手工调整。
 
 ---
 
-## 单独使用：给任意 HTML 产物开启批注模式
+## 什么时候选我 vs 选别的 Skill
 
-当你手里有一份现成 HTML 文件想边看边圈改时：
-
-### 1. 安装
-
-```bash
-npx skills add https://github.com/thePlannerIvan/planners-review-core --skill planners-review-core
-```
-
-或克隆至本地 Skill 目录：
-
-```bash
-git clone https://github.com/thePlannerIvan/planners-review-core.git ~/.codex/skills/planners-review-core
-# 或
-git clone https://github.com/thePlannerIvan/planners-review-core.git ~/.claude/skills/planners-review-core
-```
-
-### 2. 一条命令生成并打开批注面
-
-```bash
-# 为已有 HTML 生成配套 review-surface.json（不改动原 HTML 文件一个字节）
-node scripts/open-artifact.mjs --entry path/to/your-page.html
-
-# 有 DSH 侧栏：由 Agent 调用 review_open({ surface: "path/to/review-surface.json" })
-# 无 DSH 环境：启动本地审阅宿主并在浏览器打开
-node scripts/review-host.mjs start path/to/review-surface.json
-```
-
-你也可以直接在对话里对 Agent 说：
-
-```text
-用 planners-review-core 把这份 HTML 打开成可批注页面，我想在网页里直接点选修改意见后再让你改。
-```
-
-> **暗色模式自动同步**：在 DSH 深色模式下打开侧栏，或无插件环境下本地系统处于深色模式（`prefers-color-scheme: dark`），`review-bridge.js` 会自动同步页面的 `body[data-ds-dark-theme]`，批注浮栏与支持暗色令牌的页面无需额外配置即可随宿主切换。
+| 你的当下场景 | 用哪个 Skill | 原因 |
+| --- | --- | --- |
+| 手头有现成 HTML 报告/网页/原型，想直接在页面上点选、框选或改字批注 | **本 Skill (`planners-review-core`)** | 不修改原 HTML 代码，一键加上空间批注浮栏与导出清单 |
+| 作为其他审阅型 Skill（如 `planners-note`、`planners-board`）的配套运行底座 | **本 Skill (`planners-review-core`)** | 提供统一网页桥接与本地浏览器宿主能力 |
+| 想编辑 Markdown 文章、提案主线并做红绿内联修订 | [`planners-note`](https://github.com/thePlannerIvan/planners-note) | 专为纯净 `.md` 文档设计的所见即所得协作编辑器 |
+| 要从零制作商业信息图或可导出 PPTX 的多页提案画布 | [`planners-board`](https://github.com/thePlannerIvan/planners-board) | 专攻矢量画布、图表插槽与 PPTX/PDF 交付 |
 
 ---
 
-## 接驳独立命令后端（`review-backend.json`）
+## 30 秒上手与安装
 
-持续保存与并发工作台（如 [`planners-note`](../planners-note/README.md) 的 `planners-note/1` 与 `planners-ppt-hell` 的 `svg-workbench/1`）各自作为独立 Skill 存在，在根目录放置 `review-backend.json`（`review-backend/1`）。本底座仅扫描已安装受信 Skill 目录自动发现并转交受限浏览器命令，不在公共协议层内嵌具体业务工作台代码。
+### 方式一：通用 Agent 平台（Claude Code / Codex / Antigravity / Cursor，零插件本地浏览器即用）
+
+**安装提示词（直接发给你的 Agent）**：
+
+```text
+请帮我安装 planners-review-core Skill：使用 npx skills add 安装 https://github.com/thePlannerIvan/planners-review-core。
+```
+
+或自己手动在终端运行（需 Node.js 20+，零第三方依赖）：
+
+```bash
+npx skills add https://github.com/thePlannerIvan/planners-review-core --skill planners-review-core -y
+```
+
+### 方式二：DSH（DeepSeek Harness 桌面端）用户（可选增强：原生右侧栏体验）
+
+如果你使用 DeepSeek Harness（DSH），可以通过一键安装器 [Planners Form](https://github.com/thePlannerIvan/planners-form) 在设置页勾选安装，并配合 [DSH Review Dock](https://github.com/thePlannerIvan/dsh-review-dock) 获得原生右侧栏审阅体验；没有 DSH 也不影响任何功能，所有审阅界面会自动在本地浏览器打开。
+
+### 装完怎么对 AI 开口？（直接复制）
+
+```text
+用 $planners-review-core 把当前目录的 report.html 打开成可批注页面，我想在网页里直接改字并框选修改意见后再让你返修。
+```
 
 ---
 
 <details>
-<summary>Skill 开发者说明：`review-surface/2.0.0` 契约、桥 API、命令通道与回归测试</summary>
+<summary>开发者说明：CLI、契约细节、目录结构与测试（普通用户可忽略）</summary>
 
-### 给自己的 Skill 接入双宿主审阅（4 步）
+### 单独给任意 HTML 产物开启批注模式
 
-1. **准备审阅页面目录**：入口 HTML 推荐保留裸标记 `{{REVIEW_BRIDGE}}` 独占一行（允许省略以兼容普通 HTML 产物——两个宿主都会兜底追加到 `</body>` 前，仅校验器给出 `bridge_placeholder_absent` 警告；不要写进 `<script src>` 或 `<script>` 标签内，免得替换嵌套破损）。也不要在页面目录复制 `review-bridge.js`。
-2. **编写 `review-surface.json`**：遵循 `contracts/review-surface.schema.json`（**7 个必填字段 + 7 个可选字段**，宿主只读契约字段，不解释任何业务审阅语义）：
-   - **必填 7 项**：`contract_version`（`"review-surface/2.0.0"`）、`id`（`<skill>/<面>`，同一对话按 `id` 复用/刷新标签）、`title`、`project_root`、`dir`、`entry`、`wake`（`mode`: `queue | steer` + `text`）。
-   - **可选 7 项**：`description`、`feedback`（提交落盘路径，省略则只靠 `wake` 回传）、`draft`（未提交草稿恢复文件）、`watch`（监听元数据变更推 `review/changed`）、`annotate`（`true` 时注入 `assets/annotate/annotate.js` 产 `artifact-annotations/1`）、`command_backend`（`svg-workbench/1` 或 `planners-note/1`）、`capabilities`。
-3. **页面调用桥接口**：
-   ```js
-   const review = await ReviewBridge.connect()
-   const url = await review.asset('shots/page-03.png', { v: 'v2' })
-   const txt = await review.readText('snapshot.json')
-   await review.command({ op: 'save', ...payload }) // 内容/结构审阅工作台推荐走命令通道
-   await review.draft(payload)                      // 刷新可恢复草稿
-   await review.write(document)                     // 原样写 feedback 文件
-   await review.wake({ unit: 'page-03' })           // 需要唤醒模型处理再调
-   review.on('changed', ({ units }) => { /* 更新局部视图 */ })
-   ```
+```bash
+# 1. 为已有 HTML 生成配套 review-surface.json（不改动原 HTML 一字节，输出 artifact-annotations/1）
+node scripts/open-artifact.mjs --entry path/to/your-page.html
+
+# 2. 无 DSH 环境下启动本地审阅宿主并在浏览器打开
+node scripts/review-host.mjs start path/to/review-surface.json
+```
+
+### 给自己的 Skill 接入 `review-surface/2.0.0` 双宿主审阅
+
+1. **页面接入**：入口 HTML 推荐保留裸标记 `{{REVIEW_BRIDGE}}` 独占一行（省略时两宿主也会兜底注入，仅校验器给出警告）。
+2. **编写 `review-surface.json`**：遵循 [contracts/review-surface.schema.json](contracts/review-surface.schema.json)（7 个必填字段：`contract_version`、`id`、`title`、`project_root`、`dir`、`entry`、`wake`；可选 `description`、`feedback`、`draft`、`watch`、`annotate`、`command_backend`、`capabilities`）。
+3. **桥接口调用**：通过 `const review = await ReviewBridge.connect()` 使用 `asset()`、`readText()`、`command()`、`draft()`、`write()`、`wake()` 及 `review.on('changed', ...)`；支持 `review-backend/1`（如 `planners-note/1`、`planners-board/1`）位置信任命令发现。
 4. **校验与启动**：
-   ```bash
-   node scripts/validate-surface.mjs "<surface.json>" --text
-   node scripts/review-host.mjs start "<surface.json>"
-   ```
 
-更多规范见：`references/architecture.md`、`references/annotate.md`、`references/command-transport.md`。
+```bash
+node scripts/validate-surface.mjs path/to/review-surface.json --text
+node scripts/review-host.mjs start path/to/review-surface.json
+```
 
-### 环境要求与双向测试
-
-- **运行环境**：Node.js 20+（零第三方依赖，绑定 `127.0.0.1` 随机端口）。Python 类 Skill（如 `planners-ppt-hell`、`video-craft`）可通过 `scripts/lib/review_host.py` 薄传输层调用同一 Node 宿主 CLI。
-- **回归测试（两条入口都要跑）**：
-  ```bash
-  npm test                                               # JS 校验器、发现机制、命令传输、本地宿主与桥回归
-  npm run test:python                                    # Python 传输层与宿主生命周期回归
-  ```
+更多架构、批注与命令传输规范见：[references/architecture.md](references/architecture.md)、[references/annotate.md](references/annotate.md)、[references/command-transport.md](references/command-transport.md)。
 
 ### 目录结构
 
@@ -125,18 +112,22 @@ planners-review-core/
 │   ├── review-bridge.js                # 双宿主运行时桥
 │   ├── dsh-tokens.css                  # DSH 共享视觉令牌唯一源
 │   ├── review-ui/                      # 审阅交互组件与图标资源
-│   └── annotate/                       # 无依赖 HTML 产物批注层
+│   └── annotate/                       # 无依赖 HTML 产物空间批注层（artifact-annotations/1）
 ├── scripts/
 │   ├── open-artifact.mjs               # 任意 HTML 一键建批注面入口
 │   ├── validate-surface.mjs            # surface 结构与包含性校验器
 │   ├── review-host.mjs                 # 本地宿主生命周期唯一 CLI
 │   ├── serve-review.mjs                # 无 DSH 插件时的本地浏览器宿主
-│   ├── review-ui.mjs / vendor-review-ui.mjs
-│   ├── vendor_dsh_tokens.py / inline_review_tokens.py
-│   ├── lib/review-command.mjs          # 位置信任 review-backend.json 发现与受限命令传输
-│   └── lib/review_host.py              # Python 侧宿主传输封装
+│   └── lib/                            # review-command.mjs 与 Python review_host.py 封装
 ├── evals/                              # JS + Python 回归测试集
 └── references/                         # 接缝架构、命令传输与批注规范
+```
+
+### 回归测试
+
+```bash
+npm test                                # JS 校验器、发现机制、命令传输、本地宿主与桥回归
+npm run test:python                     # Python 传输层与宿主生命周期回归
 ```
 
 </details>
@@ -152,6 +143,11 @@ planners-review-core/
 ## 相关项目
 
 - [DSH Review Dock](https://github.com/thePlannerIvan/dsh-review-dock) —— DSH 右侧栏宿主插件（与本底座无缝配合）
-- [Planners Proposal](https://github.com/thePlannerIvan/Planners-Proposal-System) —— 策略共创与 Storyline 文字工作台
-- [Planners Bypage](https://github.com/thePlannerIvan/planners-bypage) —— 逐页 PPT 文案、配图与审阅
-- [Planner's PPT Hell](https://github.com/thePlannerIvan/planners-ppt-hell) —— SVG / PPTX 制作与看图返修工作台
+- [Planners Note](https://github.com/thePlannerIvan/planners-note) —— 纯净无锚点 Markdown 协作编辑器
+- [Planners Proposal](https://github.com/thePlannerIvan/planners-proposal) —— 商业提案策略共创与 Storyline 工作台
+- [Planners Bypage](https://github.com/thePlannerIvan/planners-bypage) —— 逐页 PPT 文案、配图与核查工作台
+- [Planners Board](https://github.com/thePlannerIvan/planners-board) —— SVG / PPTX 制作与看图返修工作台
+
+## English Summary
+
+Planners Review Core is the shared dual-host review bridge for AI workflows and a one-command spatial annotation tool for any standalone HTML page. It renders interactive review surfaces inside DSH sidebars or zero-plugin local browsers, and lets users directly edit text, select elements, or draw region comments on existing HTML files without modifying the original HTML bytes.

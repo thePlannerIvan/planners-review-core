@@ -45,7 +45,7 @@ test('local host preserves backend rejection details despite nonzero CLI exit', 
 test('local host refuses browser model, unknown operations and execution overrides before spawn', async (t) => {
   const f = await commandFixture(t);
   const origin = await startCommandHost(t, f);
-  const invalid = [null, [], { op: 'resolve' }, { op: 'checkout' }, { op: 'add_page' }, { op: 'delete_page' }, { op: 'save', author: 'model' },
+  const invalid = [null, [], { op: 'resolve' }, { op: 'commit_working' }, { op: 'add_page' }, { op: 'delete_page' }, { op: 'save', author: 'model' },
     { op: 'save', root: '/tmp/another' }, { op: 'state', executable: '/bin/sh' }, { op: 'state', command_backend: '/tmp/evil.py' }];
   for (const payload of invalid) assert.equal((await (await post(origin, payload)).json()).ok, false);
   assert.equal((await f.calls()).length, 0);

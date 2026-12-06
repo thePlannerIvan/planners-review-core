@@ -15,16 +15,16 @@ export async function commandFixture(t, { backend = 'stub' } = {}) {
   t.after(() => rm(base, { recursive: true, force: true }));
   const core = join(base, '00-system', 'planners-review-core');
   await cp(SOURCE, core, { recursive: true });
-  const pptSkill = join(base, '03-design-delivery', 'planners-ppt-hell');
-  const processor = join(pptSkill, 'scripts', 'workbench_store.py');
+  const boardSkill = join(base, '03-design-delivery', 'planners-board');
+  const processor = join(boardSkill, 'scripts', 'board_store.py');
   await mkdir(dirname(processor), { recursive: true });
-  await writeFile(join(pptSkill, 'review-backend.json'), JSON.stringify({
+  await writeFile(join(boardSkill, 'review-backend.json'), JSON.stringify({
     contract: 'review-backend/1',
-    backend_id: 'svg-workbench/1',
+    backend_id: 'planners-board/1',
     runner: 'python3',
-    entry: 'scripts/workbench_store.py',
+    entry: 'scripts/board_store.py',
     args: ['--command-json', '--browser'],
-    model_only_routes: ['checkout', 'resolve', 'add_page', 'delete_page'],
+    model_only_routes: ['commit_working', 'add_page', 'delete_page', 'resolve', 'update_copy', 'add_asset'],
     max_input_bytes: 16777216,
   }, null, 2));
   await writeFile(processor, `import json, sys
@@ -58,9 +58,9 @@ else:
     print(json.dumps({'ok': True, 'args': args, 'payload': payload}))
 `);
   if (backend === 'candidate') {
-    const manifest = resolveBackendManifest('svg-workbench/1');
-    if (!manifest) throw new Error('Candidate svg-workbench/1 backend is required for the integration test');
-    await cp(join(manifest.skillDir, 'review-backend.json'), join(pptSkill, 'review-backend.json'));
+    const manifest = resolveBackendManifest('planners-board/1');
+    if (!manifest) throw new Error('Candidate planners-board/1 backend is required for the integration test');
+    await cp(join(manifest.skillDir, 'review-backend.json'), join(boardSkill, 'review-backend.json'));
     const latest = manifest.entry;
     await cp(latest, processor);
     const from = dirname(latest);
@@ -82,7 +82,7 @@ else:
   const data = {
     contract_version: 'review-surface/2.0.0', id: 'fixture/command', title: 'Fixture',
     project_root: '..', dir: '.', entry: 'index.html', wake: { mode: 'steer', text: '{unit}' },
-    capabilities: ['command', 'future'], command_backend: 'svg-workbench/1',
+    capabilities: ['command', 'future'], command_backend: 'planners-board/1',
   };
   const setSurface = async (change = {}) => writeFile(surface, JSON.stringify({ ...data, ...change }));
   await setSurface();
@@ -91,11 +91,11 @@ else:
 }
 
 export async function seedWorkbench(f) {
-  await mkdir(join(f.project, '_internal/01_content'), { recursive: true });
-  await writeFile(join(f.project, '_internal/01_content/page_content.json'), JSON.stringify({ pages: [{ page_key: 'page_01' }, { page_key: 'page_02' }] }));
-  await mkdir(join(f.project, '_internal/02_svg_source'), { recursive: true });
+  await mkdir(join(f.project, '_internal/content'), { recursive: true });
+  await writeFile(join(f.project, '_internal/content/page_content.json'), JSON.stringify({ pages: [{ page_key: 'page_01' }, { page_key: 'page_02' }] }));
+  await mkdir(join(f.project, 'slides'), { recursive: true });
   for (const key of ['page_01', 'page_02']) {
-    await writeFile(join(f.project, '_internal/02_svg_source', key + '.svg'), '<svg xmlns="http://www.w3.org/2000/svg"><text id="title">Original</text><rect id="box" width="20" height="10"/></svg>');
+    await writeFile(join(f.project, 'slides', key + '.svg'), '<svg xmlns="http://www.w3.org/2000/svg"><text id="title">Original</text><rect id="box" width="20" height="10"/></svg>');
   }
 }
 
