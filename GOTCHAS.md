@@ -142,7 +142,7 @@
 - **行为修正**：① `/asset` 只放行图片 MIME 白名单（扩展名判定），其余一律 404；② SVG 响应带 `Content-Security-Policy: sandbox; script-src 'none'` 与 `X-Content-Type-Options: nosniff`，顶层打开也不执行；③ 页面只用 `<img>`，不内联 SVG；④ 换文件入口按扩展名核对真实字节签名，`pixel.png` 里塞 HTML/SVG 直接拒。
 - **证据**：`evals/test_doc_assets.mjs` 的「位图与 SVG 都能就地加载」一条（CSP 头 + `evil.html` 404）与锁定替换一条。
 - **状态**：已落地。
-- **module**：`planners-md`（`scripts/lib/server.mjs` `/asset` 与 `scripts/lib/assets.mjs`）
+- **module**：`planners-note`（`scripts/lib/server.mjs` `/asset` 与 `scripts/lib/assets.mjs`）
 
 ## 14. Range 请求整文件 `readFileSync` 会打爆内存，日志只靠继承句柄会被云盘同步截断
 

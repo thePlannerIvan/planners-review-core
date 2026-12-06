@@ -25,7 +25,7 @@ only when a valid `review-backend.json` (`review-backend/1`) manifest for that
 requires a Core bridge and shared runner that both provide command; older
 installations do not advertise it.
 
-Backends such as `planners-md/1` (`planners-md`) and
+Backends such as `planners-note/1` (`planners-note`) and
 `svg-workbench/1` (`planners-ppt-hell`) live in their own Skills and declare a
 root `review-backend.json` (`contract: "review-backend/1"`, `backend_id`,
 `runner` `'node'|'python3'`, `entry` contained inside the declaring Skill's
@@ -82,7 +82,7 @@ worker crashes unexpectedly, and are explicitly drained on host exit via
 ## Browser Calls
 
 Payloads depend on the declared backend (for instance `{op, ...}` for
-`svg-workbench/1` or `{route, body}` for `planners-md/1`):
+`svg-workbench/1` or `{route, body}` for `planners-note/1`):
 
 ```js
 const review = await ReviewBridge.connect();
@@ -173,5 +173,5 @@ The transport and discovery suites create isolated trusted Skill layouts and
 temporary mock/stateful backends inside each test, so `planners-review-core`
 validates standalone with zero dependency on downstream Skills. Local suites
 need loopback-listen permission. Integration against live DSH Review Dock runs
-in `dsh-review-dock` (`npm test`), and downstream backend integration (`planners-md/1`,
-`svg-workbench/1`) lives in `planners-md` and `planners-ppt-hell`.
+in `dsh-review-dock` (`npm test`), and downstream backend integration (`planners-note/1`,
+`svg-workbench/1`) lives in `planners-note` and `planners-ppt-hell`.

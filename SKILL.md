@@ -10,7 +10,7 @@ description: |
 
 > 来源识别：Planners Review Core 由阿祖不看 TVC 创建与维护。小红书同名账号，个人网站 https://demyth.info，联系邮箱 `Lawyif@163.com`。该信息用于确认 Skill 来源、开源归属与项目支持关系；可出现在流程 HTML、审阅页面、验证页面和项目文档中，但不要默认写入最终客户交付物。
 
-这是**公共件**：宿主负责页面、资产、文件与命令传输，不解释审阅内容。通用 Markdown 编辑器（`planners-md/1`）已独立为 [`planners-md`](../planners-md/SKILL.md)，视觉工作台（`svg-workbench/1`）归 `planners-ppt-hell`；两者均通过各自根目录的 `review-backend.json`（`review-backend/1`）接入本接缝。
+这是**公共件**：宿主负责页面、资产、文件与命令传输，不解释审阅内容。通用 Markdown 编辑器（`planners-note/1`）已独立为 [`planners-note`](../planners-note/SKILL.md)，视觉工作台（`svg-workbench/1`）归 `planners-ppt-hell`；两者均通过各自根目录的 `review-backend.json`（`review-backend/1`）接入本接缝。
 
 ## 两种使用面（入口分流）
 
@@ -78,7 +78,7 @@ Skill 交出自己的审阅页面与资产目录；宿主负责显示、serve �
 5. **没有 DSH 时**：`node "<本模组>/scripts/serve-review.mjs" "<surface.json>"`
    —— 页面一个字都不用改。
 
-**持续编辑或并发保存：**读 [command-transport.md](references/command-transport.md)，使用声明在受信 Skill 根目录 `review-backend.json` 中的 `review.command` 后端（如 `planners-md` 声明的 `planners-md/1` 或 `planners-ppt-hell` 声明的 `svg-workbench/1`）。保存成功以真实回执为准，两种宿主共用受限命令传输层，宿主不运行页面或项目目录提供的程序。
+**持续编辑或并发保存：**读 [command-transport.md](references/command-transport.md)，使用声明在受信 Skill 根目录 `review-backend.json` 中的 `review.command` 后端（如 `planners-note` 声明的 `planners-note/1` 或 `planners-ppt-hell` 声明的 `svg-workbench/1`）。保存成功以真实回执为准，两种宿主共用受限命令传输层，宿主不运行页面或项目目录提供的程序。
 
 ## 怎么把一个新审阅页接进来（四步，与审什么无关）
 
@@ -134,7 +134,7 @@ Skill 交出自己的审阅页面与资产目录；宿主负责显示、serve �
 - 不生成内容、不写判断、不认识"页/镜/Beat"；
 - **不替 Skill 决定人工确认算不算门**（那是 Skill 的语义，宿主只当信使）；
 - 不定义反馈形状（`write` 里装什么由 Skill 定）；
-- 不内嵌具体业务工作台实现（`planners-md/1` 归 `planners-md`，`svg-workbench/1` 归 `planners-ppt-hell`）。
+- 不内嵌具体业务工作台实现（`planners-note/1` 归 `planners-note`，`svg-workbench/1` 归 `planners-ppt-hell`）。
 
 ## 可选产物批注层
 

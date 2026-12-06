@@ -47,7 +47,7 @@ test('validate-surface accepts dynamic ^[a-z0-9-]+/[0-9]+$ command_backend and r
     return { status: res.status, out: JSON.parse(res.stdout) };
   };
 
-  for (const good of ['custom-workbench/2', 'svg-workbench/1', 'planners-md/1', 'tool9/10']) {
+  for (const good of ['custom-workbench/2', 'svg-workbench/1', 'planners-note/1', 'tool9/10']) {
     f.writeSurface({ command_backend: good });
     const res = validate();
     assert.equal(res.status, 0, `expected ${good} to pass: ${JSON.stringify(res.out.errors)}`);
@@ -371,7 +371,7 @@ test('discovers manifests via PLANNERS_MODULES_HOME, ~/.dsh/skills symlinked mou
     assert.equal(r2.from, 'dsh-skills');
   });
 
-  // 2) Monorepo NN-* category dir scan discovers custom-cat and planners-md/1 manifests
+  // 2) Monorepo NN-* category dir scan discovers custom-cat and planners-note/1 manifests
   const mono = join(f.base, 'mono');
   const monoCore = join(mono, '00-system', 'planners-review-core');
   cpSync(CORE, monoCore, { recursive: true });
@@ -382,11 +382,11 @@ test('discovers manifests via PLANNERS_MODULES_HOME, ~/.dsh/skills symlinked mou
     contract: 'review-backend/1', backend_id: 'mono-cat/1', runner: 'node', entry: 'entry.mjs', model_only_routes: [],
   }), 'utf8');
 
-  const monoDocSkill = join(mono, '00-system', 'planners-md');
+  const monoDocSkill = join(mono, '00-system', 'planners-note');
   mkdirSync(monoDocSkill, { recursive: true });
   writeFileSync(join(monoDocSkill, 'entry.mjs'), 'process.stdout.write(JSON.stringify({ ok: true, from: "manifest-doc" }))', 'utf8');
   writeFileSync(join(monoDocSkill, 'review-backend.json'), JSON.stringify({
-    contract: 'review-backend/1', backend_id: 'planners-md/1', runner: 'node', entry: 'entry.mjs', model_only_routes: ['claim'],
+    contract: 'review-backend/1', backend_id: 'planners-note/1', runner: 'node', entry: 'entry.mjs', model_only_routes: ['claim'],
   }), 'utf8');
 
   const monoRunner = await import(pathToFileURL(join(monoCore, 'scripts', 'lib', 'review-command.mjs')).href);
@@ -396,13 +396,13 @@ test('discovers manifests via PLANNERS_MODULES_HOME, ~/.dsh/skills symlinked mou
     const rc = await monoRunner.runBrowserCommand({ file: f.surfacePath, base: f.dir, data: catData, projectRoot: f.projectRoot, dir: f.dir }, { route: 'ping' });
     assert.equal(rc.from, 'monorepo-nn');
 
-    const docData = JSON.parse(readFileSync(f.writeSurface({ command_backend: 'planners-md/1' }), 'utf8'));
+    const docData = JSON.parse(readFileSync(f.writeSurface({ command_backend: 'planners-note/1' }), 'utf8'));
     const rd = await monoRunner.runBrowserCommand({ file: f.surfacePath, base: f.dir, data: docData, projectRoot: f.projectRoot, dir: f.dir }, { route: 'open' });
     assert.equal(rd.from, 'manifest-doc');
   });
 });
 
-test('has zero hardcoded fallbacks for svg-workbench/1 or planners-md/1 and discovers both manifests', async (t) => {
+test('has zero hardcoded fallbacks for svg-workbench/1 or planners-note/1 and discovers both manifests', async (t) => {
   const f = makeSurfaceFixture(t);
   const emptyRoots = join(f.base, 'empty-roots');
   mkdirSync(emptyRoots, { recursive: true });
@@ -410,7 +410,7 @@ test('has zero hardcoded fallbacks for svg-workbench/1 or planners-md/1 and disc
   assert.equal(mod.resolveCommandProcessor, undefined, 'resolveCommandProcessor legacy fallback must be removed');
 
   await withEnv({ PLANNERS_REVIEW_SKILL_ROOTS: emptyRoots }, async () => {
-    for (const backendId of ['svg-workbench/1', 'planners-md/1']) {
+    for (const backendId of ['svg-workbench/1', 'planners-note/1']) {
       const data = JSON.parse(readFileSync(f.writeSurface({ command_backend: backendId }), 'utf8'));
       assert.equal(mod.commandEnabled(data), false, `${backendId} must be disabled without review-backend.json`);
       const res = await mod.runBrowserCommand({ file: f.surfacePath, base: f.dir, data, projectRoot: f.projectRoot, dir: f.dir }, { op: 'state' });
@@ -419,7 +419,7 @@ test('has zero hardcoded fallbacks for svg-workbench/1 or planners-md/1 and disc
     }
   });
 
-  // In the monorepo without overrides, both svg-workbench/1 and planners-md/1 must resolve via review-backend.json
+  // In the monorepo without overrides, both svg-workbench/1 and planners-note/1 must resolve via review-backend.json
   await withEnv({ PLANNERS_REVIEW_SKILL_ROOTS: undefined }, async () => {
     const svgManifest = mod.resolveBackendManifest('svg-workbench/1');
     assert.ok(svgManifest, 'svg-workbench/1 manifest must be discovered in monorepo');
@@ -428,9 +428,9 @@ test('has zero hardcoded fallbacks for svg-workbench/1 or planners-md/1 and disc
     assert.equal(svgManifest.maxInputBytes, 16 * 1024 * 1024);
     assert.deepEqual([...svgManifest.modelOnlyRoutes].sort(), ['add_page', 'checkout', 'delete_page', 'resolve', 'save_model']);
 
-    const docManifest = mod.resolveBackendManifest('planners-md/1');
-    assert.ok(docManifest, 'planners-md/1 manifest must be discovered in monorepo');
-    assert.equal(docManifest.backend_id, 'planners-md/1');
+    const docManifest = mod.resolveBackendManifest('planners-note/1');
+    assert.ok(docManifest, 'planners-note/1 manifest must be discovered in monorepo');
+    assert.equal(docManifest.backend_id, 'planners-note/1');
     assert.equal(docManifest.runner, 'node');
     assert.equal(docManifest.maxInputBytes, 16 * 1024 * 1024);
     assert.deepEqual([...docManifest.modelOnlyRoutes].sort(), ['claim', 'complete', 'suggest']);

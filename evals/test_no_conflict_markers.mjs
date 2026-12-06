@@ -14,7 +14,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
-const SKIP = new Set(['node_modules', '.git', '.planners-md', 'records']);
+const SKIP = new Set(['node_modules', '.git', '.planners-note', 'records']);
 const EXTS = new Set(['.js', '.mjs', '.css', '.md', '.json', '.html', '.yml', '.yaml']);
 const MARKERS = [/^<<<<<<< /m, /^>>>>>>> /m, /^=======$/m];
 
