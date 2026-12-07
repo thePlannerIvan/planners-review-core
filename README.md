@@ -18,14 +18,14 @@
 
 ```text
 场景 A · 作为公共审阅底座（给其它 Skill 自动铺路）
-  有 DSH 侧栏插件 → 审阅页直接嵌进 DSH 右侧栏，点提交自动唤醒对话
-  无插件任意平台  → 自动在本机启动本地网页服务，你在浏览器改完回对话说一声即可
+  有 DSH 侧栏插件 → 审阅面直接嵌进 DSH 右侧栏，点提交自动唤醒对话
+  无插件任意平台  → 启动本地浏览器审阅并在后台 wait 监听，点提交同样自动唤醒原对话
 
 场景 B · 给任意现成 HTML 网页一键加空间批注（零改动原文件）
   手里的报告 / 原型 / 落地页 HTML
     → 生成配套批注配置（原 HTML 一字节不动）
     → 在网页里直接改字、点选元素、框选区域或划词写批注
-    → 导出结构化批注清单，交给 AI 精准返修
+    → 点提交自动唤醒对话并交给 AI 精准返修
 ```
 
 - **跨平台零门槛**：无论你用 Claude Code、Codex、Antigravity 还是 Cursor，没有 DSH 插件也能自动在本地浏览器打开完整交互审阅面。
@@ -37,7 +37,7 @@
 
 | 你的当下场景 | 用哪个 Skill | 原因 |
 | --- | --- | --- |
-| 手头有现成 HTML 报告/网页/原型，想直接在页面上点选、框选或改字批注 | **本 Skill (`planners-review-core`)** | 不修改原 HTML 代码，一键加上空间批注浮栏与导出清单 |
+| 手头有现成 HTML 报告/网页/原型，想直接在页面上点选、框选或改字批注 | **本 Skill (`planners-review-core`)** | 不修改原 HTML 代码，一键加上空间批注浮栏并提交返修 |
 | 作为其他审阅型 Skill（如 `planners-note`、`planners-board`）的配套运行底座 | **本 Skill (`planners-review-core`)** | 提供统一网页桥接与本地浏览器宿主能力 |
 | 想编辑 Markdown 文章、提案主线并做红绿内联修订 | [`planners-note`](https://github.com/thePlannerIvan/planners-note) | 专为纯净 `.md` 文档设计的所见即所得协作编辑器 |
 | 要从零制作商业信息图或可导出 PPTX 的多页提案画布 | [`planners-board`](https://github.com/thePlannerIvan/planners-board) | 专攻矢量画布、图表插槽与 PPTX/PDF 交付 |
@@ -81,8 +81,9 @@ npx skills add https://github.com/thePlannerIvan/planners-review-core --skill pl
 # 1. 为已有 HTML 生成配套 review-surface.json（不改动原 HTML 一字节，输出 artifact-annotations/1）
 node scripts/open-artifact.mjs --entry path/to/your-page.html
 
-# 2. 无 DSH 环境下启动本地审阅宿主并在浏览器打开
-node scripts/review-host.mjs start path/to/review-surface.json
+# 2. 无 DSH 环境下打开本地浏览器宿主，并后台挂起 wait 自动唤醒
+node scripts/review-host.mjs open path/to/review-surface.json
+node scripts/review-host.mjs wait path/to/review-surface.json
 ```
 
 ### 给自己的 Skill 接入 `review-surface/2.0.0` 双宿主审阅
@@ -110,14 +111,15 @@ planners-review-core/
 │   └── review-surface.schema.json      # review-surface/2.0.0 权威契约
 ├── assets/
 │   ├── review-bridge.js                # 双宿主运行时桥
-│   ├── dsh-tokens.css                  # DSH 共享视觉令牌唯一源
-│   ├── review-ui/                      # 审阅交互组件与图标资源
-│   └── annotate/                       # 无依赖 HTML 产物空间批注层（artifact-annotations/1）
+│   ├── workbench-tokens.css            # 工作台 Layer-1 设计令牌副本（同步至 annotate.js）
+│   ├── dsh-tokens.css                  # 下游兼容层视觉令牌（过渡保留）
+│   └── annotate/                       # 无依赖 HTML 产物标注脚本（artifact-annotations/1）
 ├── scripts/
 │   ├── open-artifact.mjs               # 任意 HTML 一键建批注面入口
 │   ├── validate-surface.mjs            # surface 结构与包含性校验器
 │   ├── review-host.mjs                 # 本地宿主生命周期唯一 CLI
 │   ├── serve-review.mjs                # 无 DSH 插件时的本地浏览器宿主
+│   ├── sync-annotate-tokens.mjs        # 工作台令牌同步进 annotate.js 与零漂移校验
 │   └── lib/                            # review-command.mjs 与 Python review_host.py 封装
 ├── evals/                              # JS + Python 回归测试集
 └── references/                         # 接缝架构、命令传输与批注规范

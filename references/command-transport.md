@@ -29,16 +29,22 @@ Backends such as `planners-note/1` (`planners-note`) and
 `planners-board/1` (`planners-board`) live in their own Skills and declare a
 root `review-backend.json` (`contract: "review-backend/1"`, `backend_id`,
 `runner` `'node'|'python3'`, `entry` contained inside the declaring Skill's
-realpath, optional `args`, `model_only_routes`, and `max_input_bytes`). Trusted
+realpath, optional `args`, optional `model_only_routes`, and optional `max_input_bytes`). Trusted
 discovery scans only `PLANNERS_REVIEW_SKILL_ROOTS`, `$PLANNERS_MODULES_HOME`,
 monorepo `NN-*` sibling category directories, and installed runtime Skill
 directories — never `surface.projectRoot`, `surface.dir`, or request-supplied
 paths.
 
-`model_only_routes` declared in `review-backend.json` (checked against
-`payload.route ?? payload.op`) are rejected by `review-command.mjs` before
-spawning the backend so browser calls can never invoke model-only CLI routes.
-All other backend payloads pass through to stdin unchanged.
+Transport security vs. backend role boundary:
+- **System & execution security (enforced by `review-command.mjs`)**: trusted-root
+  manifest discovery, entry containment, `author !== "model"`, blocked host/path/executable
+  overrides, payload byte limits, and timeouts.
+- **Human vs. model operation boundary (owned by the backend)**: preferred design is
+  physically separating browser command handlers from model CLI subcommands so no route
+  list is needed at all. Backends sharing one entry point may optionally declare
+  `model_only_routes` in `review-backend.json` (checked against `payload.route ?? payload.op`)
+  so `review-command.mjs` rejects model-only routes before spawning. All other payloads
+  pass through to stdin unchanged and are verified by the backend under `--browser`.
 
 Selection of Python for `runner: "python3"` is host-owned:
 `PLANNERS_REVIEW_PYTHON`, then `PYTHON`, then `python3` on PATH. Node backends
@@ -102,11 +108,13 @@ if (!receipt.ok) {
 }
 ```
 
-Browser operations are `get`, `state`, `save`, `feedback`, `snapshot`, `restore`, `history`
-and `order`. Browser `author: model`, `checkout`, `resolve` and nonallowlisted
-operations are rejected. The backend enforces human patch-only saves and rejects
-model candidate SVG submission. Feedback rewrite authorization is a human
-backend operation, not an identity rewrite performed by transport.
+Allowed browser operations are defined and enforced by each backend under
+`--browser` (for example `get`, `state`, `save`, `feedback`, `snapshot`,
+`restore`, `history`, and `order` in `planners-board/1`). Transport always
+rejects `author: "model"` and host/executable overrides, and pre-rejects any
+route listed in optional `model_only_routes`; unknown or disallowed operations
+are rejected by the backend itself (`ok: false`). Feedback rewrite authorization
+is a human backend operation, not an identity rewrite performed by transport.
 
 The sidebar surface supplies per-page feedback controls. Transport adds no
 whole-deck sidebar control and does not invent or restrict domain feedback scope.
@@ -157,8 +165,9 @@ Models use the fixed Store CLI directly, with JSON stdin and without `--browser`
 ```
 
 There is no DSH model command tool and no browser switch for becoming a model.
-The backend owns model candidates, checkout, task resolution and protected-edit
-rules. No model is required for a human command/save receipt.
+The backend owns model candidates, task resolution, and protected-edit rules
+(ideally separated physically from browser routes or guarded under `--browser`).
+No model is required for a human command/save receipt.
 
 ## Verification
 

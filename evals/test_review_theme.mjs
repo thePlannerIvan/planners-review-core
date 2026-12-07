@@ -32,8 +32,10 @@ async function loadPlaywright() {
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const BRIDGE = join(ROOT, 'assets', 'review-bridge.js');
+const ANNOTATE = join(ROOT, 'assets', 'annotate', 'annotate.js');
 const OPEN_ARTIFACT = join(ROOT, 'scripts', 'open-artifact.mjs');
 const SERVE_REVIEW = join(ROOT, 'scripts', 'serve-review.mjs');
+const REVIEW_HOST = join(ROOT, 'scripts', 'review-host.mjs');
 
 function makeElement(attrs = {}) {
   const map = new Map(Object.entries(attrs).map(([k, v]) => [k, String(v)]));
@@ -267,6 +269,23 @@ function rgbFraction(cssColor) {
   throw new Error(`unexpected color format: ${cssColor}`);
 }
 
+async function annotateElement(page, targetSelector, comment, { submit = false } = {}) {
+  await page.evaluate(() => {
+    document.getElementById('ra-host').shadowRoot.querySelector('[data-mode="element"]').click();
+  });
+  await page.locator(targetSelector).click();
+  await page.waitForFunction(() => {
+    const pop = document.getElementById('ra-host')?.shadowRoot?.querySelector('.pop');
+    return pop && !pop.hidden;
+  }, null, { timeout: 4000 });
+  await page.evaluate(({ text, doSubmit }) => {
+    const sr = document.getElementById('ra-host').shadowRoot;
+    sr.querySelector('.pop textarea').value = text;
+    sr.querySelector('.pop .save').click();
+    if (doSubmit) sr.querySelector('.bar .submit').click();
+  }, { text: comment, doSubmit: submit });
+}
+
 test('open-artifact + serve-review syncs dark/light prefers-color-scheme in Chromium and preserves original HTML bytes', async (t) => {
   const pw = await loadPlaywright();
   if (!pw.available) {
@@ -333,32 +352,161 @@ test('open-artifact + serve-review syncs dark/light prefers-color-scheme in Chro
   const lightChannels = rgbFraction(lightStyles.barBg);
   assert.ok(Math.min(...lightChannels) > 0.9, `annotate bar must be light, got ${lightStyles.barBg}`);
 
+  // Case A: submit with live background wait running -> neutral success toast + auto-wake
+  const origin = new URL(info.url).origin;
+  const waitChild = spawn(process.execPath, [REVIEW_HOST, 'wait', openJson.surface, '--ttl', '4000', '--fallback', '100', '--timeout', '8000'], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let waitStdout = '';
+  let waitStderr = '';
+  waitChild.stdout.on('data', (chunk) => { waitStdout += String(chunk); });
+  waitChild.stderr.on('data', (chunk) => { waitStderr += String(chunk); });
+  const waitDone = new Promise((resolveDone) => {
+    waitChild.on('exit', (code) => {
+      let json = null;
+      try { json = waitStdout.trim() ? JSON.parse(waitStdout) : null; } catch { /* raw checked on failure */ }
+      resolveDone({ code, stdout: waitStdout, stderr: waitStderr, json });
+    });
+  });
+  t.after(() => {
+    if (waitChild.exitCode === null && waitChild.signalCode === null) {
+      try { waitChild.kill('SIGKILL'); } catch { /* ignore */ }
+    }
+  });
+  const deadline = Date.now() + 4000;
+  while (Date.now() < deadline) {
+    const capsRes = await fetch(`${origin}/__review/capabilities`, { cache: 'no-store' });
+    const caps = await capsRes.json();
+    if (caps.waiter_online === true) break;
+    await new Promise((r) => setTimeout(r, 35));
+  }
+
   // Annotate an element via real UI click & submit
-  await page.evaluate(() => {
-    document.getElementById('ra-host').shadowRoot.querySelector('[data-mode="element"]').click();
-  });
-  await page.locator('#target').click();
-  await page.waitForFunction(() => {
-    const pop = document.getElementById('ra-host')?.shadowRoot?.querySelector('.pop');
-    return pop && !pop.hidden;
-  }, null, { timeout: 4000 });
-  await page.evaluate(() => {
-    const sr = document.getElementById('ra-host').shadowRoot;
-    sr.querySelector('.pop textarea').value = '这里需要改数字';
-    sr.querySelector('.pop .save').click();
-    sr.querySelector('.bar .submit').click();
-  });
+  await annotateElement(page, '#target', '这里需要改数字', { submit: true });
 
   const feedbackFile = join(sandbox, 'annotations.json');
   await page.waitForFunction(() => {
     const sr = document.getElementById('ra-host')?.shadowRoot;
-    return sr?.querySelector('.toast')?.textContent?.includes('已写入');
+    const toast = sr?.querySelector('.toast');
+    return toast?.classList.contains('show') && toast?.textContent?.includes('已提交 · 对话已收到');
   }, null, { timeout: 4000 });
-  const saved = JSON.parse(readFileSync(feedbackFile, 'utf8'));
+  const caseAToast = await page.evaluate(() => {
+    const tEl = document.getElementById('ra-host')?.shadowRoot?.querySelector('.toast');
+    return { text: tEl?.textContent || '', isErr: !!tEl?.classList.contains('err') };
+  });
+  assert.equal(caseAToast.isErr, false, 'auto-woken submit must not flash red error toast');
+
+  const woken = await waitDone;
+  assert.equal(woken.code, 0, woken.stderr + woken.stdout);
+  assert.equal(woken.json?.event, 'wake');
+  assert.equal(woken.json?.feedback_path, feedbackFile);
+
+  let saved = JSON.parse(readFileSync(feedbackFile, 'utf8'));
   assert.equal(saved.contract, 'artifact-annotations/1');
   assert.equal(saved.annotations.length, 1);
   assert.equal(saved.annotations[0].comment, '这里需要改数字');
   assert.equal(Buffer.compare(readFileSync(entry), beforeBytes), 0, 'original HTML bytes must remain completely untouched');
+
+  // Case B: local host alive but no background wait running -> calm neutral toast (no red .err)
+  await annotateElement(page, 'h1', '标题微调', { submit: true });
+  await page.waitForFunction(() => {
+    const sr = document.getElementById('ra-host')?.shadowRoot;
+    const toast = sr?.querySelector('.toast');
+    return toast?.classList.contains('show') && toast?.textContent?.includes('批注已落盘');
+  }, null, { timeout: 4000 });
+  const caseBToast = await page.evaluate(() => {
+    const tEl = document.getElementById('ra-host')?.shadowRoot?.querySelector('.toast');
+    return { text: tEl?.textContent || '', isErr: !!tEl?.classList.contains('err') };
+  });
+  assert.equal(caseBToast.isErr, false, 'persisted submit without waiter must not flash red error toast');
+  saved = JSON.parse(readFileSync(feedbackFile, 'utf8'));
+  assert.equal(saved.annotations.length, 2);
+
+  // Clear annotations must NOT invoke native window.confirm and 5s Undo Toast must restore them
+  let dialogOpened = false;
+  page.on('dialog', async (d) => {
+    dialogOpened = true;
+    await d.dismiss().catch(() => {});
+  });
+  await page.evaluate(() => {
+    const sr = document.getElementById('ra-host').shadowRoot;
+    sr.querySelector('[data-act="sheet"]').click();
+    sr.querySelector('[data-act="clear"]').click();
+  });
+  assert.equal(dialogOpened, false, 'clearing annotations must never open window.confirm');
+  assert.equal(await page.evaluate(() => window.ReviewAnnotate.getState().annotations), 0);
+  await page.evaluate(() => {
+    const sr = document.getElementById('ra-host').shadowRoot;
+    sr.querySelector('.toast-undo').click();
+  });
+  assert.equal(await page.evaluate(() => window.ReviewAnnotate.getState().annotations), 2);
+});
+
+test('annotate.js hides offline copy export sheet and disables submit cleanly when disconnected', async (t) => {
+  const pw = await loadPlaywright();
+  if (!pw.available) {
+    t.skip(pw.reason);
+    return;
+  }
+  const annotateSrc = readFileSync(ANNOTATE, 'utf8').replaceAll('</script', '<\\/script');
+  const html = [
+    '<!doctype html>',
+    '<html lang="zh-CN">',
+    '<head><meta charset="utf-8"><title>断连态测试</title></head>',
+    '<body><main style="padding-top:72px"><p id="p1">离线段落</p></main>',
+    `<script>\n${annotateSrc}\n</script>`,
+    '</body></html>',
+  ].join('\n');
+
+  const browser = await pw.playwright.chromium.launch({ headless: true });
+  t.after(() => browser.close().catch(() => {}));
+  const page = await browser.newPage();
+  await page.setContent(html, { waitUntil: 'load' });
+
+  await page.waitForFunction(() => {
+    const sr = document.getElementById('ra-host')?.shadowRoot;
+    const notice = sr?.querySelector('.notice');
+    return notice && !notice.hidden && notice.textContent?.includes('审阅服务未连接');
+  }, null, { timeout: 6000 });
+
+  await annotateElement(page, '#p1', '断连态添加一条批注');
+
+  const domState = await page.evaluate(() => {
+    const sr = document.getElementById('ra-host').shadowRoot;
+    return {
+      submitDisabled: !!sr.querySelector('.bar .submit')?.disabled,
+      hasExportSheet: sr.querySelector('.export-sheet') !== null,
+      textareaCount: sr.querySelectorAll('textarea').length,
+      annotations: window.ReviewAnnotate.getState().annotations,
+    };
+  });
+  assert.equal(domState.annotations, 1);
+  assert.equal(domState.submitDisabled, true, 'submit button must remain disabled when disconnected');
+  assert.equal(domState.hasExportSheet, false, 'legacy offline export-sheet must be removed completely');
+  assert.equal(domState.textareaCount, 0, 'no raw JSON export textarea should exist in shadow DOM');
+
+  // Mid-session disconnect: connect to live local host, then shut down local host and click Submit
+  const liveBox = mkdtempSync(join(tmpdir(), 'review-mid-disconnect-'));
+  t.after(() => rmSync(liveBox, { recursive: true, force: true }));
+  const liveEntry = join(liveBox, 'report.html');
+  writeFileSync(liveEntry, '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>中途断连</title></head><body><main style="padding-top:72px"><p id="m1">测试段落</p></main></body></html>', 'utf8');
+  const openMid = spawnSync(process.execPath, [OPEN_ARTIFACT, '--entry', liveEntry, '--json'], { encoding: 'utf8' });
+  assert.equal(openMid.status, 0, openMid.stderr + openMid.stdout);
+  const hostInfo = await startLocalHost(t, JSON.parse(openMid.stdout).surface);
+  const midPage = await browser.newPage();
+  await midPage.goto(hostInfo.url, { waitUntil: 'load' });
+  await midPage.waitForFunction(() => window.ReviewAnnotate?.getState?.().connected === true);
+  await annotateElement(midPage, '#m1', '中途断连测试');
+  await fetch(`${new URL(hostInfo.url).origin}/__review/shutdown`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+  await midPage.evaluate(() => {
+    document.getElementById('ra-host').shadowRoot.querySelector('.bar .submit').click();
+  });
+  await midPage.waitForFunction(() => {
+    const sr = document.getElementById('ra-host')?.shadowRoot;
+    const notice = sr?.querySelector('.notice');
+    const submit = sr?.querySelector('.bar .submit');
+    return notice && !notice.hidden && notice.textContent?.includes('审阅服务未连接') && submit?.disabled === true;
+  }, null, { timeout: 5000 });
 });
 
 test('SKILL.md / README.md / references/annotate.md expose explicit user HTML annotation entry without blanket non-trigger block', () => {

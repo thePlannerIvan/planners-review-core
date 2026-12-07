@@ -40,6 +40,7 @@ BRIDGE_PLACEHOLDER = '{{REVIEW_BRIDGE}}'
 HOST_STATE_NAME = 'review_host.json'
 HOST_LOG_NAME = 'review_host.log'
 WAKE_LOG_NAME = 'wake-log.jsonl'
+WAITER_STATE_NAME = 'review_waiter.json'
 
 HERE = Path(__file__).resolve().parent          # <review-core>/scripts/lib
 CLI = HERE.parent/'review-host.mjs'
@@ -155,6 +156,7 @@ def surface_paths(surface):
         'draft': (base/str(doc['draft'])).resolve() if doc.get('draft') else None,
         'watch': [(base/str(rel)).resolve() for rel in (doc.get('watch') or [])],
         'wake_log': (feedback.parent/WAKE_LOG_NAME) if feedback else (base/WAKE_LOG_NAME),
+        'waiter': (feedback.parent/WAITER_STATE_NAME) if feedback else (base/WAITER_STATE_NAME),
     }
 
 
@@ -194,6 +196,20 @@ def open_review(surface, port=0, open_browser=True):
     if not open_browser:
         args.append('--no-open')
     return _run('open', *args)
+
+
+def wait_for_wake(surface, *, session=None, timeout_ms=None, ttl_ms=None, fallback_ms=None):
+    """阻塞等待审阅面唤醒事件、接管（superseded）或超时，返回结构化 JSON。"""
+    args = [Path(surface).resolve()]
+    if session is not None:
+        args.extend(['--session', str(session)])
+    if timeout_ms is not None:
+        args.extend(['--timeout', str(int(timeout_ms))])
+    if ttl_ms is not None:
+        args.extend(['--ttl', str(int(ttl_ms))])
+    if fallback_ms is not None:
+        args.extend(['--fallback', str(int(fallback_ms))])
+    return _run('wait', *args)
 
 
 def _pid_alive(pid):

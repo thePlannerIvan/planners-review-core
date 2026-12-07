@@ -285,7 +285,7 @@ class MirroredNames(TempProjects):
 
     def test_mirrored_names_agree_with_the_cli(self):
         constants = review_host._run('constants')
-        for name in ('CONTRACT_VERSION', 'BRIDGE_PLACEHOLDER', 'HOST_STATE_NAME', 'HOST_LOG_NAME', 'WAKE_LOG_NAME'):
+        for name in ('CONTRACT_VERSION', 'BRIDGE_PLACEHOLDER', 'HOST_STATE_NAME', 'HOST_LOG_NAME', 'WAKE_LOG_NAME', 'WAITER_STATE_NAME'):
             with self.subTest(name=name):
                 self.assertEqual(getattr(review_host, name), constants[name])
 
@@ -296,6 +296,50 @@ class NodeLookup(TempProjects):
             self.assertTrue(Path(review_host.node_binary()).name.startswith('node'))
         except ValueError as error:
             self.assertIn('node', str(error))
+
+
+@unittest.skipUnless(have_node(), 'needs node (the host and the validator are serve-review.mjs / validate-surface.mjs)')
+class WaiterWakeup(TempProjects):
+    def test_wait_for_wake_timeout_and_live_wakeup(self):
+        import threading
+        import urllib.request
+
+        state = self.start(self.a)
+        origin = state['url'].rsplit('/', 2)[0]
+
+        timed = review_host.wait_for_wake(self.a, timeout_ms=200, ttl_ms=1000, fallback_ms=50)
+        self.assertTrue(timed['ok'])
+        self.assertEqual(timed['event'], 'timeout')
+
+        def trigger_wake():
+            deadline = time.time() + 4.0
+            while time.time() < deadline:
+                try:
+                    with urllib.request.urlopen(f'{origin}/__review/capabilities', timeout=1.0) as resp:
+                        caps = json.loads(resp.read().decode('utf-8'))
+                    if caps.get('waiter_online'):
+                        break
+                except OSError:
+                    pass
+                time.sleep(0.05)
+            req = urllib.request.Request(
+                f'{origin}/__review/wake',
+                data=json.dumps({'unit': 'py-unit', 'text': 'Python wait 唤醒测试'}).encode('utf-8'),
+                headers={'content-type': 'application/json'},
+                method='POST',
+            )
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                wake_receipt = json.loads(resp.read().decode('utf-8'))
+            self.assertTrue(wake_receipt['woke'])
+
+        sender = threading.Thread(target=trigger_wake, daemon=True)
+        sender.start()
+        woken = review_host.wait_for_wake(self.a, session='py-sess', timeout_ms=5000, ttl_ms=2000, fallback_ms=100)
+        sender.join(timeout=2.0)
+        self.assertTrue(woken['ok'])
+        self.assertEqual(woken['event'], 'wake')
+        self.assertEqual(woken['session_id'], 'py-sess')
+        self.assertEqual(woken['wake']['unit'], 'py-unit')
 
 
 if __name__ == '__main__':

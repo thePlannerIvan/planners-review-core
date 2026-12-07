@@ -1,0 +1,217 @@
+/* ============================================================================
+ * Workbench Design System — Layer-1 Foundation Tokens (Canonical Source)
+ *
+ * Canonical source: 02-skills-library/docs/workbench-design/workbench-tokens.css
+ * Design contract:  02-skills-library/docs/workbench-design/DESIGN.md
+ *
+ * DO NOT hand-edit consumer copies inside individual Skills/projects.
+ * Update the canonical file and run:
+ *   node 02-skills-library/docs/workbench-design/sync-tokens.mjs --sync
+ * ========================================================================== */
+
+:root,
+body {
+  color-scheme: light;
+
+  /* 3-tier tonal surfaces + Whisper-Tinted Rails canvas */
+  --wb-canvas: #FFFFFF;
+  --wb-rail: #FAFAFB;
+  --wb-bottom: #F6F6F7;
+  --wb-paper: #FFFFFF;
+  --wb-trough: #F1F1F3;
+
+  /* Neutral ink & hairline scale */
+  --wb-ink-strong: #111113;
+  --wb-ink: #1E1E21;
+  --wb-prose-ink: #27272A;
+  --wb-muted: #5C5C63;
+  --wb-subtle: #8F8F98;
+  --wb-line: rgb(20 20 23 / 6.5%);
+  --wb-line-strong: rgb(20 20 23 / 16%);
+  --wb-hover: rgb(20 20 23 / 4.5%);
+
+  /* Chrome accent & family brand seal */
+  --wb-accent: #18181B;
+  --wb-on-accent: #FFFFFF;
+  --wb-brand-seal: #E24B2B;
+  --wb-focus-ring: rgb(24 24 27 / 28%);
+
+  /* System status semantics */
+  --wb-danger: #B42318;
+  --wb-status-ok: #2F7A52;
+  --wb-status-busy: #C4820E;
+  --wb-status-off: #9CA3AF;
+
+  /* Typography & chrome geometry */
+  --wb-font-sans: "Source Han Sans SC", "思源黑体", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  --wb-font-serif: "Source Han Serif SC", "思源宋体", "Noto Serif SC", Georgia, serif;
+  --wb-font-mono: "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+  --wb-prose-strong-weight: 580;
+  --wb-prose-h1-weight: 600;
+  --wb-prose-h2-weight: 580;
+  --wb-topbar-h: 48px;
+  --wb-radius-sm: 6px;
+  --wb-radius-md: 8px;
+  --wb-radius-lg: 12px;
+
+  /* Elevation & floating surfaces */
+  --wb-paper-border: 0 1px 2px rgb(16 18 22 / 3%), inset 0 0 0 1px rgb(20 20 23 / 4.5%);
+  --wb-overlay-shadow: 0 18px 40px -12px rgb(16 18 22 / 18%);
+  --wb-popover-shadow: 0 10px 30px -8px rgb(16 18 22 / 12%), 0 1px 3px rgb(16 18 22 / 5%);
+  --wb-toolbar-bg: #18181B;
+  --wb-toolbar-border: rgb(255 255 255 / 10%);
+  --wb-toast-bg: #18181B;
+  --wb-toast-border: rgb(255 255 255 / 10%);
+  --wb-dock-bg: color-mix(in srgb, var(--wb-paper) 88%, transparent);
+  --wb-dock-border: rgb(20 20 23 / 9%);
+  --wb-dock-highlight: rgb(255 255 255 / 72%);
+  --wb-dock-shadow: 0 12px 32px -8px rgb(16 18 22 / 14%), 0 2px 6px -1px rgb(16 18 22 / 5%);
+
+  /* Subtle content surface helpers */
+  --wb-code-inline-bg: rgb(20 20 23 / 3.2%);
+  --wb-code-border: rgb(20 20 23 / 6%);
+  --wb-th-bg: rgb(20 20 23 / 2.2%);
+  --wb-sel-bg: rgb(24 24 27 / 11%);
+  --wb-drop-label-bg: rgb(255 255 255 / 80%);
+
+  /* Scrollbar */
+  --wb-scrollbar-thumb: rgb(20 20 23 / 14%);
+  --wb-scrollbar-thumb-hover: rgb(20 20 23 / 26%);
+
+  /* Motion grammar */
+  --wb-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --wb-ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --wb-dur-fast: 110ms;
+  --wb-dur-base: 160ms;
+  --wb-dur-slow: 220ms;
+  --wb-press-scale: 0.97;
+}
+
+body[data-ds-dark-theme] {
+  color-scheme: dark;
+  --wb-canvas: #151517;
+  --wb-rail: #18181B;
+  --wb-bottom: #141416;
+  --wb-paper: #1C1C1F;
+  --wb-trough: #232327;
+  --wb-ink-strong: #F4F4F6;
+  --wb-ink: #E2E2E6;
+  --wb-prose-ink: #D8D8DE;
+  --wb-muted: #9898A2;
+  --wb-subtle: #696973;
+  --wb-line: rgb(255 255 255 / 7.5%);
+  --wb-line-strong: rgb(255 255 255 / 17%);
+  --wb-hover: rgb(255 255 255 / 5.5%);
+  --wb-accent: #F4F4F6;
+  --wb-on-accent: #141416;
+  --wb-focus-ring: rgb(244 244 246 / 34%);
+  --wb-danger: #F08076;
+  --wb-paper-border: inset 0 0 0 1px rgb(255 255 255 / 6%);
+  --wb-status-ok: #52B788;
+  --wb-status-busy: #E5B03B;
+  --wb-status-off: #72727C;
+  --wb-code-inline-bg: rgb(255 255 255 / 4.5%);
+  --wb-code-border: rgb(255 255 255 / 8%);
+  --wb-th-bg: rgb(255 255 255 / 3%);
+  --wb-sel-bg: rgb(244 244 246 / 16%);
+  --wb-toolbar-bg: #27272B;
+  --wb-toolbar-border: rgb(255 255 255 / 12%);
+  --wb-toast-bg: #27272B;
+  --wb-toast-border: rgb(255 255 255 / 12%);
+  --wb-drop-label-bg: rgb(28 28 31 / 78%);
+  --wb-overlay-shadow: 0 18px 40px -12px rgb(0 0 0 / 55%);
+  --wb-popover-shadow: 0 14px 36px -8px rgb(0 0 0 / 55%);
+  --wb-dock-bg: color-mix(in srgb, var(--wb-paper) 86%, transparent);
+  --wb-dock-border: rgb(255 255 255 / 12%);
+  --wb-dock-highlight: rgb(255 255 255 / 6%);
+  --wb-dock-shadow: 0 16px 36px -10px rgb(0 0 0 / 56%), 0 2px 6px rgb(0 0 0 / 28%);
+  --wb-scrollbar-thumb: rgb(255 255 255 / 14%);
+  --wb-scrollbar-thumb-hover: rgb(255 255 255 / 26%);
+}
+
+@media (prefers-color-scheme: dark) {
+  body:not([data-ds-light-theme]) {
+    color-scheme: dark;
+    --wb-canvas: #151517;
+    --wb-rail: #18181B;
+    --wb-bottom: #141416;
+    --wb-paper: #1C1C1F;
+    --wb-trough: #232327;
+    --wb-ink-strong: #F4F4F6;
+    --wb-ink: #E2E2E6;
+    --wb-prose-ink: #D8D8DE;
+    --wb-muted: #9898A2;
+    --wb-subtle: #696973;
+    --wb-line: rgb(255 255 255 / 7.5%);
+    --wb-line-strong: rgb(255 255 255 / 17%);
+    --wb-hover: rgb(255 255 255 / 5.5%);
+    --wb-accent: #F4F4F6;
+    --wb-on-accent: #141416;
+    --wb-focus-ring: rgb(244 244 246 / 34%);
+    --wb-danger: #F08076;
+    --wb-paper-border: inset 0 0 0 1px rgb(255 255 255 / 6%);
+    --wb-status-ok: #52B788;
+    --wb-status-busy: #E5B03B;
+    --wb-status-off: #72727C;
+    --wb-code-inline-bg: rgb(255 255 255 / 4.5%);
+    --wb-code-border: rgb(255 255 255 / 8%);
+    --wb-th-bg: rgb(255 255 255 / 3%);
+    --wb-sel-bg: rgb(244 244 246 / 16%);
+    --wb-toolbar-bg: #27272B;
+    --wb-toolbar-border: rgb(255 255 255 / 12%);
+    --wb-toast-bg: #27272B;
+    --wb-toast-border: rgb(255 255 255 / 12%);
+    --wb-drop-label-bg: rgb(28 28 31 / 78%);
+    --wb-overlay-shadow: 0 18px 40px -12px rgb(0 0 0 / 55%);
+    --wb-popover-shadow: 0 14px 36px -8px rgb(0 0 0 / 55%);
+    --wb-dock-bg: color-mix(in srgb, var(--wb-paper) 86%, transparent);
+    --wb-dock-border: rgb(255 255 255 / 12%);
+    --wb-dock-highlight: rgb(255 255 255 / 6%);
+    --wb-dock-shadow: 0 16px 36px -10px rgb(0 0 0 / 56%), 0 2px 6px rgb(0 0 0 / 28%);
+    --wb-scrollbar-thumb: rgb(255 255 255 / 14%);
+    --wb-scrollbar-thumb-hover: rgb(255 255 255 / 26%);
+  }
+}
+
+* {
+  box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: var(--wb-scrollbar-thumb) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--wb-scrollbar-thumb);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--wb-scrollbar-thumb-hover);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root,
+  body {
+    --wb-dur-fast: 1ms;
+    --wb-dur-base: 1ms;
+    --wb-dur-slow: 1ms;
+    --wb-press-scale: 1;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

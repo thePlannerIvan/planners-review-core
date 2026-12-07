@@ -38,9 +38,13 @@
  * 页面在哪、serve 哪棵树、反馈写哪、盯哪些文件，全部从那份文档里读。
  * 它导出上面那些函数，所以 Node 侧的测试可以直接 import（不必起进程）。
  */
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import {
+  closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync,
+  realpathSync, renameSync, statSync, unlinkSync, watch, writeFileSync,
+} from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
-import { dirname, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const CONTRACT_VERSION = 'review-surface/2.0.0';
@@ -48,6 +52,11 @@ export const BRIDGE_PLACEHOLDER = '{{REVIEW_BRIDGE}}';
 export const HOST_STATE_NAME = 'review_host.json';
 export const HOST_LOG_NAME = 'review_host.log';
 export const WAKE_LOG_NAME = 'wake-log.jsonl';
+export const WAITER_STATE_NAME = 'review_waiter.json';
+export const WAITER_CONTRACT = 'review-waiter/1';
+export const DEFAULT_WAITER_TTL_MS = 10000;
+export const DEFAULT_WAITER_HEARTBEAT_MS = 3000;
+export const DEFAULT_WAITER_FALLBACK_MS = 5000;
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const VALIDATE_SCRIPT = resolve(HERE, 'validate-surface.mjs');
@@ -80,6 +89,7 @@ export function surfacePaths(surface) {
   const base = dirname(path);
   const dir = resolve(base, text(doc.dir) || '.');
   const feedback = doc.feedback ? resolve(base, text(doc.feedback)) : null;
+  const wakeLog = feedback ? resolve(dirname(feedback), WAKE_LOG_NAME) : resolve(base, WAKE_LOG_NAME);
   return {
     surface: path,
     base,
@@ -88,12 +98,17 @@ export function surfacePaths(surface) {
     entry: resolve(dir, text(doc.entry)),
     feedback,
     watch: (Array.isArray(doc.watch) ? doc.watch : []).map((rel) => resolve(base, text(rel))),
-    wakeLog: feedback ? resolve(dirname(feedback), WAKE_LOG_NAME) : resolve(base, WAKE_LOG_NAME),
+    wakeLog,
+    waiter: resolve(dirname(wakeLog), WAITER_STATE_NAME),
   };
 }
 
 export function hostStatePath(surface) {
   return resolve(dirname(resolve(surface)), HOST_STATE_NAME);
+}
+
+export function waiterStatePath(surface) {
+  return surfacePaths(surface).waiter;
 }
 
 /** 落盘（幂等：内容没变就不碰 mtime）。**本模组不生产这份文档** —— 该填什么值是各家的业务。 */
@@ -401,6 +416,264 @@ export async function openReview(surface, port = 0, openBrowser = true) {
   return { ...state, started, reused: !started, opened, surface: String(paths.surface), path: state.url };
 }
 
+/* ------------------------------------------------------------------ 监听租约与后台 wait */
+
+function atomicWriteJson(filePath, data) {
+  const dir = dirname(filePath);
+  mkdirSync(dir, { recursive: true });
+  const mode = existsSync(filePath) ? (statSync(filePath).mode & 0o777) : 0o644;
+  const temp = join(dir, `.${basename(filePath)}.${process.pid}.${randomUUID()}.tmp`);
+  const fd = openSync(temp, 'wx', mode);
+  try {
+    writeFileSync(fd, JSON.stringify(data, null, 2) + '\n', 'utf8');
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  try {
+    renameSync(temp, filePath);
+  } catch (error) {
+    try { unlinkSync(temp); } catch { /* ignore cleanup */ }
+    throw error;
+  }
+}
+
+function readJsonOrNull(filePath) {
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 单点真源：当前审阅面是否有未过期且 PID 真实存活的后台 wait 监听。 */
+export function readWaiterStatus(surface, { now = () => Date.now() } = {}) {
+  const waiterFile = waiterStatePath(surface);
+  const lease = readJsonOrNull(waiterFile);
+  if (!lease) return { online: false, status: 'none', lease: null, path: waiterFile };
+  if (lease.status === 'superseded') return { online: false, status: 'superseded', lease, path: waiterFile };
+  if (lease.status !== 'active') return { online: false, status: 'none', lease, path: waiterFile };
+  const exp = Date.parse(lease.expires_at);
+  if (!Number.isFinite(exp) || now() > exp) {
+    return { online: false, status: 'expired', lease, path: waiterFile };
+  }
+  if (!pidAlive(lease.pid)) {
+    return { online: false, status: 'dead', lease, path: waiterFile };
+  }
+  return { online: true, status: 'active', lease, path: waiterFile };
+}
+
+/** 由侧栏宿主调用：仅当存在活跃本地监听时标记被接管；无活跃租约时保持零磁盘写入。 */
+export function preemptWaiter(surface, { takenBy = 'dsh', sessionId = null } = {}) {
+  const waiterFile = waiterStatePath(surface);
+  if (!existsSync(waiterFile)) return { ok: true, preempted: false };
+  const current = readJsonOrNull(waiterFile);
+  if (!current || current.status !== 'active') return { ok: true, preempted: false };
+  const label = takenBy && takenBy !== 'dsh'
+    ? String(takenBy)
+    : (sessionId ? `dsh:${sessionId}` : 'dsh');
+  atomicWriteJson(waiterFile, {
+    ...current,
+    status: 'superseded',
+    taken_by: label,
+  });
+  return { ok: true, preempted: true, waiter_id: current.waiter_id ?? null, taken_by: label };
+}
+
+function readWakeEntries(wakeLogPath) {
+  if (!existsSync(wakeLogPath)) return [];
+  let raw = '';
+  try { raw = readFileSync(wakeLogPath, 'utf8'); } catch { return []; }
+  const out = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      out.push(JSON.parse(trimmed));
+    } catch { /* 忽略半行写入瞬间 */ }
+  }
+  return out;
+}
+
+export async function waitForWake(surface, {
+  sessionId = null,
+  timeoutMs = null,
+  ttlMs = DEFAULT_WAITER_TTL_MS,
+  fallbackMs = DEFAULT_WAITER_FALLBACK_MS,
+  signal = null,
+} = {}) {
+  const paths = surfacePaths(surface);
+  validateSurface(paths.surface);
+  const envSession = (process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim() || null;
+  const activeSession = (sessionId && String(sessionId).trim()) || envSession;
+  const safeTtlMs = Number.isFinite(ttlMs) && ttlMs >= 100 ? Number(ttlMs) : DEFAULT_WAITER_TTL_MS;
+  const safeFallbackMs = Number.isFinite(fallbackMs) && fallbackMs >= 50 ? Number(fallbackMs) : DEFAULT_WAITER_FALLBACK_MS;
+  const heartbeatMs = Math.min(DEFAULT_WAITER_HEARTBEAT_MS, Math.max(40, Math.floor(safeTtlMs / 2)));
+
+  const wakeDir = dirname(paths.wakeLog);
+  mkdirSync(wakeDir, { recursive: true });
+  const waiterFile = paths.waiter;
+  const baselineCount = readWakeEntries(paths.wakeLog).length;
+  const waiterId = randomUUID();
+  const startedMs = Date.now();
+  const startedIso = new Date(startedMs).toISOString();
+
+  atomicWriteJson(waiterFile, {
+    contract: WAITER_CONTRACT,
+    waiter_id: waiterId,
+    session_id: activeSession,
+    pid: process.pid,
+    status: 'active',
+    taken_by: null,
+    started_at: startedIso,
+    heartbeat_at: startedIso,
+    expires_at: new Date(startedMs + safeTtlMs).toISOString(),
+  });
+
+  return new Promise((done) => {
+    let finished = false;
+    let watcher = null;
+    let fallbackTimer = null;
+    let hbTimer = null;
+    let timeoutTimer = null;
+    let debounceTimer = null;
+    let checking = false;
+    let recheckQueued = false;
+
+    const releaseOwnLease = () => {
+      try {
+        const current = readJsonOrNull(waiterFile);
+        if (current && current.waiter_id === waiterId && current.status === 'active') {
+          unlinkSync(waiterFile);
+        }
+      } catch { /* ignore cleanup failure */ }
+    };
+
+    const finish = (payload, { release = true } = {}) => {
+      if (finished) return;
+      finished = true;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      if (fallbackTimer) clearInterval(fallbackTimer);
+      if (hbTimer) clearInterval(hbTimer);
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (watcher) {
+        try { watcher.close(); } catch { /* ignore */ }
+      }
+      process.off('SIGINT', onSig);
+      process.off('SIGTERM', onSig);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      if (release) releaseOwnLease();
+      done(payload);
+    };
+
+    const supersededPayload = (current) => ({
+      ok: true,
+      event: 'superseded',
+      session_id: activeSession,
+      surface: String(paths.surface),
+      taken_by: current?.taken_by || current?.session_id || 'another-waiter',
+    });
+
+    const ensureOwnLease = () => {
+      const current = readJsonOrNull(waiterFile);
+      if (!current || current.waiter_id !== waiterId || current.status === 'superseded') {
+        finish(supersededPayload(current), { release: false });
+        return null;
+      }
+      return current;
+    };
+
+    const checkOnce = () => {
+      if (finished) return;
+      if (checking) {
+        recheckQueued = true;
+        return;
+      }
+      checking = true;
+      try {
+        do {
+          recheckQueued = false;
+          if (finished) return;
+          if (!ensureOwnLease()) return;
+          const entries = readWakeEntries(paths.wakeLog);
+          for (let i = baselineCount; i < entries.length; i += 1) {
+            const entry = entries[i];
+            if (entry && entry.kind === 'wake') {
+              finish({
+                ok: true,
+                event: 'wake',
+                session_id: activeSession,
+                surface: String(paths.surface),
+                feedback_path: paths.feedback ? String(paths.feedback) : null,
+                wake: entry,
+              }, { release: true });
+              return;
+            }
+          }
+        } while (recheckQueued && !finished);
+      } finally {
+        checking = false;
+      }
+    };
+
+    const scheduleCheck = () => {
+      if (finished) return;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => checkOnce(), 15);
+    };
+
+    const heartbeat = () => {
+      if (finished) return;
+      try {
+        const current = ensureOwnLease();
+        if (!current) return;
+        const nowMs = Date.now();
+        atomicWriteJson(waiterFile, {
+          ...current,
+          heartbeat_at: new Date(nowMs).toISOString(),
+          expires_at: new Date(nowMs + safeTtlMs).toISOString(),
+        });
+      } catch { /* next heartbeat or check handles recovery */ }
+    };
+
+    const onSig = () => {
+      finish({ ok: true, event: 'aborted', session_id: activeSession, surface: String(paths.surface) }, { release: true });
+    };
+    const onAbort = () => onSig();
+
+    process.on('SIGINT', onSig);
+    process.on('SIGTERM', onSig);
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    watcher = watch(wakeDir, (_ev, filename) => {
+      if (finished) return;
+      if (!filename
+          || filename === WAKE_LOG_NAME
+          || filename === WAITER_STATE_NAME
+          || filename.startsWith(`.${WAITER_STATE_NAME}.`)) {
+        scheduleCheck();
+      }
+    });
+
+    fallbackTimer = setInterval(checkOnce, safeFallbackMs);
+    hbTimer = setInterval(heartbeat, heartbeatMs);
+    if (Number.isFinite(timeoutMs) && timeoutMs >= 0) {
+      timeoutTimer = setTimeout(() => {
+        finish({ ok: true, event: 'timeout', session_id: activeSession, surface: String(paths.surface) }, { release: true });
+      }, timeoutMs);
+    }
+
+    checkOnce();
+  });
+}
+
 /* ------------------------------------------------------------------ CLI */
 
 const USAGE = [
@@ -413,6 +686,8 @@ const USAGE = [
   '  start <surface> [--port N] [--open]  起一个无插件宿主（默认不开浏览器）',
   '  stop <surface> | --state <path>|-  停干净（SIGTERM → SIGKILL）',
   '  open <surface> [--port N] [--no-open]  起/复用并**打开浏览器**（--no-open 关掉）',
+  '  wait <surface> [--session ID] [--timeout MS]  后台监听唤醒事件（fs.watch + 心跳）',
+  '  preempt <surface> [--by dsh] [--session ID]   接管并通知在等这面的后台 wait 退出',
   '',
   '  pid <pid>                          那个 pid 还在吗（判据在这边，不在调用方的运行时里）',
   '  report <log>                       从宿主日志里解析启动自证（跨行 JSON）；没有则 null',
@@ -446,6 +721,18 @@ function stateFromArg(value) {
   if (value === undefined) return undefined;
   const raw = value === true || value === '-' ? readStdin() : readFileSync(resolve(value), 'utf8');
   return JSON.parse(raw);
+}
+
+function parseIntFlag(name, raw, { min = 0 } = {}) {
+  if (raw === undefined) return undefined;
+  if (raw === true || String(raw).trim() === '') {
+    throw new Error(`参数错误：--${name} 需要整数值`);
+  }
+  const num = Number(raw);
+  if (!Number.isFinite(num) || !Number.isInteger(num) || num < min) {
+    throw new Error(`参数错误：--${name} 必须是 >= ${min} 的整数，收到 ${JSON.stringify(raw)}`);
+  }
+  return num;
 }
 
 async function main(argv) {
@@ -488,6 +775,18 @@ async function main(argv) {
       // `open` 的默认就是"打开"——名字就是这么承诺的；无头/测试传 `--no-open`
       return openReview(surface, args.port === undefined ? 0 : Number(args.port),
         !(args['no-open'] === true || args['no-open'] === 'true'));
+    case 'wait':
+      return waitForWake(surface, {
+        sessionId: typeof args.session === 'string' ? args.session : null,
+        timeoutMs: args.timeout !== undefined ? parseIntFlag('timeout', args.timeout, { min: 0 }) : null,
+        ttlMs: parseIntFlag('ttl', args.ttl, { min: 100 }),
+        fallbackMs: parseIntFlag('fallback', args.fallback, { min: 50 }),
+      });
+    case 'preempt':
+      return preemptWaiter(surface, {
+        takenBy: typeof args.by === 'string' ? args.by : 'dsh',
+        sessionId: typeof args.session === 'string' ? args.session : null,
+      });
     case 'pid':
       // 判据在这边：僵尸语义、权限语义都归 Node（调用方只拿一个布尔）
       return { alive: pidAlive(Number(surface)) };
@@ -497,7 +796,10 @@ async function main(argv) {
       return { match: servedEntryIsOurs(resolve(surface), readFileSync(resolve(args.served), '')) };
     case 'constants':
       // 让调用方（Python 传输层）能**核对自己镜像的那几个名字**，而不是各说各话
-      return { CONTRACT_VERSION, BRIDGE_PLACEHOLDER, HOST_STATE_NAME, HOST_LOG_NAME, WAKE_LOG_NAME };
+      return {
+        CONTRACT_VERSION, BRIDGE_PLACEHOLDER, HOST_STATE_NAME, HOST_LOG_NAME,
+        WAKE_LOG_NAME, WAITER_STATE_NAME,
+      };
     default:
       process.stderr.write(USAGE + '\n');
       process.exitCode = 2;

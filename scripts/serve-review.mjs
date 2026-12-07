@@ -20,6 +20,7 @@ import { basename, dirname, extname, isAbsolute, join, normalize, resolve, sep }
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { commandEnabled, runBrowserCommand, shutdownWorkers } from './lib/review-command.mjs';
+import { WAITER_STATE_NAME, readWaiterStatus } from './review-host.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const VALIDATOR = join(HERE, 'validate-surface.mjs');
@@ -88,6 +89,7 @@ const FEEDBACK = doc.feedback ? resolve(surfaceDir, doc.feedback) : null;
 // draft 是**还没提交的草稿**（页面拿它做「刷新不丢」，模型不当它是收件）。
 const DRAFT = doc.draft ? resolve(surfaceDir, doc.draft) : null;
 const WAKE_LOG = FEEDBACK ? join(dirname(FEEDBACK), 'wake-log.jsonl') : join(surfaceDir, 'wake-log.jsonl');
+const WAITER_FILE = join(dirname(WAKE_LOG), WAITER_STATE_NAME);
 const idleMs = Number(flag('--idle-hours', 4)) * 60 * 60 * 1000;
 
 const MIME = {
@@ -226,7 +228,7 @@ function versionToken() {
   // 宿主自己写的文件（反馈、草稿、接入日志）不能算进"产物变了"：否则每次自动保存草稿
   // 都会让页面收到一次"变了"，页面上就会弹"产物已更新" —— 自己踩自己的脚。
   const ownFiles = new Set();
-  for (const candidate of [FEEDBACK, DRAFT, WAKE_LOG]) {
+  for (const candidate of [FEEDBACK, DRAFT, WAKE_LOG, WAITER_FILE]) {
     if (!candidate) continue;
     ownFiles.add(candidate);
     const landed = landingOf(PROJECT_ROOT_LEXICAL, candidate);
@@ -245,6 +247,7 @@ function versionToken() {
       if (name.isDirectory()) walk(abs);
       else if (name.isFile()) {
         if (ownFiles.has(abs)) continue;
+        if (name.name.startsWith(`.${WAITER_STATE_NAME}.`) && name.name.endsWith('.tmp')) continue;
         const st = statSync(abs);
         hash.update(`${abs.slice(ROOT.length)}:${st.size}:${st.mtimeMs}\n`);
       }
@@ -457,7 +460,10 @@ const server = createServer(async (req, res) => {
       }
       if (url.startsWith('/__review/capabilities')) {
         // `capabilities` 的含义是「**这个面现在真正能用的**」= 宿主支持 ∩ surface 声明。
-        return json(res, 200, { capabilities: EFFECTIVE_CAPABILITIES });
+        return json(res, 200, {
+          capabilities: EFFECTIVE_CAPABILITIES,
+          waiter_online: readWaiterStatus(surfacePath).online,
+        });
       }
       if (url.startsWith('/__review/bridge.js')) {
         const bridge = readFileSync(join(HERE, '..', 'assets', 'review-bridge.js'));
@@ -507,8 +513,13 @@ const server = createServer(async (req, res) => {
           const text = template.replace('{unit}', String(payload.unit ?? ''));
           mkdirSync(dirname(wakeAdmitted.target), { recursive: true });
           appendFileSync(wakeAdmitted.target, JSON.stringify({ at: new Date().toISOString(), kind: 'wake', unit: payload.unit ?? null, text }) + '\n', 'utf8');
-          console.log(`\n>>> 这一页定了（${payload.unit ?? '未指名'}）：${text}\n>>> 没有插件可唤醒，请回到对话说一声「已完成」。\n`);
-          return json(res, 200, { ok: true, woke: false, note: '没有插件：请回到对话告诉模型', log: wakeAdmitted.target });
+          const waiterStatus = readWaiterStatus(surfacePath);
+          if (waiterStatus.online) {
+            console.log(`\n>>> 这一页定了（${payload.unit ?? '未指名'}）：${text}\n>>> 已通知在线监听的对话（wait）。\n`);
+            return json(res, 200, { ok: true, woke: true, via: 'waiter', log: wakeAdmitted.target });
+          }
+          console.log(`\n>>> 这一页定了（${payload.unit ?? '未指名'}）：${text}\n>>> 当前没有在线监听的对话，请回到对话说一声「已完成」。\n`);
+          return json(res, 200, { ok: true, woke: false, via: 'none', note: '反馈已落盘；当前没有在线监听的对话，回到对话说一声即可', log: wakeAdmitted.target });
         } catch (error) { return json(res, 400, { ok: false, error: error.message }); }
       }
       return json(res, 404, { ok: false, error: 'unknown review endpoint' });
@@ -657,7 +668,7 @@ server.listen(portArg, '127.0.0.1', () => {
   console.log(JSON.stringify({
     valid: true, status: 'waiting_for_human', opened, url,
     surface: doc.id, feedback_path: FEEDBACK, wake_log: WAKE_LOG,
-    next_action_zh: '人审完之后回到对话说一声「已完成」；模型读 feedback 文件继续。'
+    next_action_zh: '可后台挂载 review-host.mjs wait 自动唤醒；若未监听，审完回到对话说一声即可。'
   }, null, 2));
 });
 

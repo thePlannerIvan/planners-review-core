@@ -235,6 +235,51 @@ test('never discovers backends in surface.projectRoot or surface.dir, and blocks
   });
 });
 
+test('allows manifests omitting model_only_routes while still enforcing security gates and rejecting invalid route shapes', async (t) => {
+  const f = makeSurfaceFixture(t);
+  const trustedRoot = join(f.base, 'trusted-optional');
+  const openSkill = join(trustedRoot, 'split-backend');
+  const badSkill = join(trustedRoot, 'bad-routes');
+  mkdirSync(openSkill, { recursive: true });
+  mkdirSync(badSkill, { recursive: true });
+
+  writeFileSync(join(openSkill, 'cmd.mjs'), `
+import { readFileSync } from 'node:fs';
+const payload = JSON.parse(readFileSync(0, 'utf8'));
+process.stdout.write(JSON.stringify({ ok: true, echo: payload }));
+`, 'utf8');
+  writeFileSync(join(openSkill, 'review-backend.json'), JSON.stringify({
+    contract: 'review-backend/1',
+    backend_id: 'split-backend/1',
+    runner: 'node',
+    entry: 'cmd.mjs',
+  }), 'utf8');
+
+  writeFileSync(join(badSkill, 'cmd.mjs'), 'process.stdout.write("{\\"ok\\":true}")', 'utf8');
+  writeFileSync(join(badSkill, 'review-backend.json'), JSON.stringify({
+    contract: 'review-backend/1',
+    backend_id: 'bad-routes/1',
+    runner: 'node',
+    entry: 'cmd.mjs',
+    model_only_routes: 'bad',
+  }), 'utf8');
+
+  const { commandEnabled, runBrowserCommand } = await import(COMMAND_MOD);
+  await withEnv({ PLANNERS_REVIEW_SKILL_ROOTS: trustedRoot }, async () => {
+    const splitData = JSON.parse(readFileSync(f.writeSurface({ command_backend: 'split-backend/1' }), 'utf8'));
+    assert.equal(commandEnabled(splitData), true);
+    const surface = { file: f.surfacePath, base: f.dir, data: splitData, projectRoot: f.projectRoot, dir: f.dir };
+
+    const okRes = await runBrowserCommand(surface, { route: 'save', author: 'human', body: { ok: 1 } });
+    assert.equal(okRes.ok, true);
+    assert.equal((await runBrowserCommand(surface, { route: 'save', author: 'model' })).code, 'browser_author');
+    assert.equal((await runBrowserCommand(surface, { route: 'save', executable: '/bin/sh' })).code, 'command_override');
+
+    const badData = JSON.parse(readFileSync(f.writeSurface({ command_backend: 'bad-routes/1' }), 'utf8'));
+    assert.equal(commandEnabled(badData), false);
+  });
+});
+
 test('enforces author, model_only_routes, overrides, and custom/default max_input_bytes before spawn', async (t) => {
   const f = makeSurfaceFixture(t);
   const trustedRoot = join(f.base, 'trusted-limits');

@@ -8,9 +8,9 @@
 当用户要求对任意独立 HTML 进行空间批注时，Agent 按以下闭环执行（不要去改写原 HTML 源码）：
 
 1. **生成审阅面**：`node "<本模组>/scripts/open-artifact.mjs" --entry <artifact.html> --json`
-2. **挂载呈现**：
+2. **挂载与监听**：
    - **有 DSH**：调用 `review_open({ surface })` 挂入右侧栏原生标签；
-   - **无 DSH**：执行 `node "<本模组>/scripts/review-host.mjs" start "<surface>"`（或 `serve-review.mjs`）起本地浏览器宿主；
+   - **无 DSH**：执行 `node "<本模组>/scripts/review-host.mjs" open "<surface>"` 在浏览器打开，并后台挂载 `node "<本模组>/scripts/review-host.mjs" wait "<surface>"` 监听提交自动唤醒对话；
 3. **收件与返修**：收到 `annotations.json`（`artifact-annotations/1`）后按批注项（`text-edit` / `element` / `region` / `text-comment`）对原 HTML 或其源数据做局部 patch。
 
 **暗色模式透传**：`review-bridge.js` 连接后会自动把宿主的明暗主题同步到 `document.body[data-ds-dark-theme]`（DSH 侧栏随父窗口 `init` / `review/theme` 实时切换；无插件本地宿主跟随 `prefers-color-scheme: dark`）。`annotate.js` 的工具栏、弹层与批注抽屉已通过 `body[data-ds-dark-theme]` 自动适配暗色（有 `dsh-tokens.css` 时走 `--dsw-*` 令牌，无令牌的独立 HTML 走暗色兜底色板）。
@@ -31,9 +31,9 @@
 
 宿主把 `assets/annotate/annotate.js` 内联进入口 HTML。页面可以留一个**裸的** `{{REVIEW_ANNOTATE}}` 独占一行指定位置；不留就追加在 `</body>` 前。
 
-- 有 DSH：`review_open` 挂侧栏。
-- 没 DSH：`serve-review.mjs` 起本地宿主，桥自动切 fetch。
-- 双击打开：页面自己带 `<script src="annotate.js">`，提交时给可复制的 JSON。
+- 有 DSH：`review_open` 挂侧栏（若本地已有后台 `wait`，会自动将其标记为被接管并退出）。
+- 没 DSH：`review-host.mjs open` 起本地宿主 + 后台 `review-host.mjs wait` 监听唤醒，点提交直接自动唤醒原对话。
+- 脱离审阅宿主直接在 Finder 打开原 HTML 时，原文件保持字节零改动，仅做纯净阅读。
 
 ## 一条命令：给已有产物做面
 
@@ -167,8 +167,8 @@ DSH 侧的 `review_open` 会出声：同一份 entry 已经被另一个面打开
 
 ## 实现页面时要守的规
 
-- **先渲染，再握手**；握手 1.5s 上限，失败按"没有宿主"降级，并在页面上说出来。
+- **先渲染，再握手**；握手 1.5s 上限，断连或无桥时顶部温和提示「审阅服务未连接」并禁用提交，不输出原始 JSON 复制窗。
 - 不碰 `localStorage`（不透明源里会抛）；状态在内存 + `draft`。
 - 自己是 shadow DOM，不改产物 DOM（唯一例外：编辑模式下给叶子文字块临时加 `contenteditable`）。
-- `draft` 900ms 防抖写；提交走 `write` + `wake`，回执照实说（本地宿主没有模型可唤醒）。
+- `draft` 900ms 防抖写；提交走 `write` + `wake`（已唤醒 → 柔和成功提示；本地落盘但无人监听 → 温和中性提示；写入或侧栏唤醒失败 → 错误提示）。
 - 收到 `review/changed` 且有未提交内容 → 提示，不自动丢弃。

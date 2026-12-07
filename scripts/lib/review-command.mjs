@@ -112,7 +112,7 @@ function loadBackendManifestWithMeta(skillDir) {
   if (typeof raw.entry !== 'string' || raw.entry.length === 0 || raw.entry.includes('\0') || isAbsolute(raw.entry)) {
     return null;
   }
-  if (!Array.isArray(raw.model_only_routes) || !raw.model_only_routes.every((r) => typeof r === 'string' && r.length > 0)) {
+  if (raw.model_only_routes !== undefined && (!Array.isArray(raw.model_only_routes) || !raw.model_only_routes.every((r) => typeof r === 'string' && r.length > 0))) {
     return null;
   }
   if (raw.args !== undefined && (!Array.isArray(raw.args) || !raw.args.every((a) => typeof a === 'string'))) {
@@ -144,7 +144,7 @@ function loadBackendManifestWithMeta(skillDir) {
     entry: realEntry,
     skillDir: realSkillDir,
     args: raw.args ?? [],
-    modelOnlyRoutes: new Set(raw.model_only_routes),
+    modelOnlyRoutes: new Set(raw.model_only_routes ?? []),
     maxInputBytes: raw.max_input_bytes ?? DEFAULT_MAX_INPUT_BYTES,
     workerStdio: raw.worker_stdio === true,
   };
