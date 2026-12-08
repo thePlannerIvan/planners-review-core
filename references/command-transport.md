@@ -1,10 +1,13 @@
 # Command Transport
 
-Use `review.command(payload)` when a surface needs a durable command receipt
-from an allowlisted backend instead of overwriting a feedback file. The same
+> Canonical terminology lives in [GLOSSARY.md](../GLOSSARY.md) — in particular **`命令后端（Command Backend）`** and **`位置信任（Location-based Trust）`**.
+
+Use `review.command(payload)` when a `审阅面（Review Surface）` needs a durable command receipt
+from a **`命令后端（Command Backend）`** discovered via **`位置信任（Location-based Trust）`**
+instead of overwriting a feedback file. The same
 bridge method works in the DSH sidebar and the local review server. Core owns
 transport only; revisions, edits, feedback authorization, ordering, snapshots
-and restore semantics belong to the backend.
+and restore semantics belong to the `命令后端（Command Backend）`.
 
 ## Surface Declaration
 
@@ -21,25 +24,25 @@ Both hosts advertise the capability intersection. A missing or unconfigured
 backend identifier does not enable command. The validator checks the syntax
 (`^[a-z0-9-]+/[0-9]+$`), while `scripts/lib/review-command.mjs` enables command
 only when a valid `review-backend.json` (`review-backend/1`) manifest for that
-`backend_id` is discovered in trusted installed Skill directories. DSH also
+`backend_id` is discovered under **`位置信任（Location-based Trust）`** (trusted installed Skill directories). DSH also
 requires a Core bridge and shared runner that both provide command; older
 installations do not advertise it.
 
-Backends such as `planners-note/1` (`planners-note`) and
+`命令后端（Command Backend）` implementations such as `planners-note/1` (`planners-note`) and
 `planners-board/1` (`planners-board`) live in their own Skills and declare a
 root `review-backend.json` (`contract: "review-backend/1"`, `backend_id`,
 `runner` `'node'|'python3'`, `entry` contained inside the declaring Skill's
-realpath, optional `args`, optional `model_only_routes`, and optional `max_input_bytes`). Trusted
+realpath, optional `args`, optional `model_only_routes`, and optional `max_input_bytes`). `位置信任（Location-based Trust）`
 discovery scans only `PLANNERS_REVIEW_SKILL_ROOTS`, `$PLANNERS_MODULES_HOME`,
 monorepo `NN-*` sibling category directories, and installed runtime Skill
 directories — never `surface.projectRoot`, `surface.dir`, or request-supplied
 paths.
 
-Transport security vs. backend role boundary:
-- **System & execution security (enforced by `review-command.mjs`)**: trusted-root
+Transport security vs. `命令后端（Command Backend）` role boundary:
+- **System & execution security (enforced by `review-command.mjs`)**: `位置信任（Location-based Trust）`
   manifest discovery, entry containment, `author !== "model"`, blocked host/path/executable
   overrides, payload byte limits, and timeouts.
-- **Human vs. model operation boundary (owned by the backend)**: preferred design is
+- **Human vs. model operation boundary (owned by the `命令后端（Command Backend）`)**: preferred design is
   physically separating browser command handlers from model CLI subcommands so no route
   list is needed at all. Backends sharing one entry point may optionally declare
   `model_only_routes` in `review-backend.json` (checked against `payload.route ?? payload.op`)

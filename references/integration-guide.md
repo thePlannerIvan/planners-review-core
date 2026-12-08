@@ -1,6 +1,6 @@
 # Skill 侧接入与运行指南
 
-> 本文档承接 `planners-review-core` `审阅接缝（Review Seam）`的接入规范、双宿主运行机制与文件索引。术语见 [GLOSSARY.md](../GLOSSARY.md)，架构决策见 [docs/adr/](../docs/adr/)。
+> 本文档承接 `planners-review-core` `审阅接缝（Review Seam）`的接入规范与双宿主运行机制。术语见 [GLOSSARY.md](../GLOSSARY.md)，模块职责与文件索引见 [architecture.md](architecture.md)，架构决策见 [docs/adr/](../docs/adr/)。
 
 ## 一、双宿主运行机制与职责边界
 
@@ -35,7 +35,7 @@
    await review.draft(payload);                    // 草稿（刷新可恢复，不视作提交）
    const saved = await review.draftRead();         // 读回草稿
    await review.command({ op: 'save', ... });      // 可选受限命令通道（需声明 capabilities: ["command"]）
-   await review.wake({ unit: 'page-03' });         // 唤醒当前对话
+   await review.wake({ unit: 'page-03' });         // 唤醒当前对话（默认替换 wake.text 的 {unit}；需动态摘要时可传 text 覆盖）
    const url = await review.asset('shots/p03.png', { v: 'v2' });
    const txt = await review.readText('state.json');
    review.on('baseline', () => { ... });           // 粘性事件：监听基准建立完成（晚订阅也会补发）
@@ -75,24 +75,3 @@
 | 整体一次 + 可选逐单位 | 声明 | 同时提供整体意见入口与逐单位入口，允许不选具体单位直接提交整体反馈 |
 | 在页面上做选项挑选 | 视下游消费 | 结果仅为文字决定时可直接 `wake`；结果需供脚本消费时声明 `feedback` 落盘工件 |
 | 简单几选一或需多轮追问协商 | 不接入 | 留在对话中确认，避免用静态表单截断多轮讨论 |
-
----
-
-## 四、目录与文件索引
-
-| 路径 | 用途 |
-|---|---|
-| `contracts/review-surface.schema.json` | `review-surface/2.0.0` 权威契约（唯一真源） |
-| `assets/review-bridge.js` | 双宿主统一通信桥（由宿主注入，无副本漂移） |
-| `assets/annotate/annotate.js` | 独立静态 HTML `网页批注（Artifact Annotation）`脚本（Shadow DOM、`artifact-annotations/1`） |
-| `assets/workbench-tokens.css` | 工作台 Layer-1 基础视觉令牌副本（同步源：`sync-annotate-tokens.mjs`） |
-| `assets/dsh-tokens.css` | 下游过渡兼容层视觉令牌（供尚未迁移的工作台内联使用） |
-| `scripts/open-artifact.mjs` | 为已有 HTML 一键生成开启网页批注的 `review-surface.json` |
-| `scripts/validate-surface.mjs` | 审阅面契约、路径包含性与注入点校验门禁 |
-| `scripts/review-host.mjs` | 本地宿主生命周期唯一 CLI（`write`/`validate`/`open`/`wait`/`preempt`/`start`/`alive`/`stop`） |
-| `scripts/serve-review.mjs` | 无 DSH 插件时的本地浏览器宿主 |
-| `scripts/sync-annotate-tokens.mjs` | 将 `assets/workbench-tokens.css` 同步进 `annotate.js` Shadow DOM 并执行零漂移守卫 |
-| `scripts/lib/review-command.mjs` | 位置信任 `review-backend/1` 发现与受限命令传输 |
-| `scripts/lib/review_host.py` | 供 Python Skill 调用 `review-host.mjs` 的无状态薄传输封装 |
-| `scripts/vendor_dsh_tokens.py` / `scripts/inline_review_tokens.py` | 下游兼容层 `dsh-tokens.css` 抽取与内联工具 |
-| `evals/` | JS 全量回归（`npm test`）与 Python 传输层回归（`npm run test:python`） |
