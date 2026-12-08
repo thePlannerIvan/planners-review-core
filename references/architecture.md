@@ -1,100 +1,86 @@
-# 架构：module、缝、边界
+# 架构：模块职责、审阅接缝与宿主边界
 
-给**改它的人**读。
+> 面向维护与扩展 `planners-review-core` 及审阅宿主的开发者。术语见 [GLOSSARY.md](../GLOSSARY.md)，架构裁决见 [docs/adr/](../docs/adr/)。
 
-## 目的与全景
+## 一、全景数据流
 
 ```text
 Skill 的审阅页面 ──┐
-Skill 的资产     ──┼→ 宿主（DSH 插件 / 本模组的本地服务器）→ 落文件 → 唤醒模型
+Skill 的项目资产 ──┼→ 审阅宿主（DSH 侧栏宿主 / 本地宿主）→ 原样落盘 → 唤醒对话
 review-bridge.js ──┘
         ↑
-   review-surface.json（契约）
+   review-surface.json（review-surface/2.0.0 契约）
 ```
 
-## 模块表
+## 二、模块职责表
 
-| module | 它是什么 | 拥有什么（唯一主人） | 接口 | 不做什么 |
+| 模块 | 职责定位 | 唯一真源内容 | 对外接口 | 明确边界 |
 |---|---|---|---|---|
-| `contracts/review-surface.schema.json` | 契约 | surface 的字段与语义 | 被校验器与宿主读取 | 不表达审阅语义（审什么、能下什么决定、怎么绑版本） |
-| `scripts/validate-surface.mjs` | **唯一校验器** | 结构、路径包含性、桥的哈希一致性 | CLI，输出 JSON，非零即不合规 | 不评价审阅设计 |
-| `assets/annotate/annotate.js` | **与内容无关的批注层**（单文件、shadow DOM、无依赖） | 四种采集（改字 / 点选 / 框选 / 选句）、版本读取、草稿自动保存与恢复、`artifact-annotations/1` | 由宿主在 `annotate: true` 时内联；协议见 [annotate.md](annotate.md) | 不认识审阅语义，不写文件，不唤醒（走桥） |
-| `assets/review-bridge.js` | 页面与宿主之间唯一的说话方式 | 两种传输（postMessage / fetch）、文件、资产、命令与唤醒 | `window.ReviewBridge.connect()`；由宿主注入 | 不解释反馈形状或页面版本 |
-| `scripts/lib/review-command.mjs` | 位置信任后端发现与受限命令传输 | `review-backend/1` 清单发现、`model_only_routes` 拦截、进程限制、结构化回执 | `runBrowserCommand(surface,payload)`；两种宿主复用 | 不硬编码下游后端、不定义业务语义、不执行页面或项目目录提供的程序 |
-| `scripts/open-artifact.mjs` | **一条命令给已有产物做面** | 写 surface（`annotate: true`）、跑校验、给出 `review_open` 调用 | CLI | 不碰产物本身，不替人决定审什么 |
-| `scripts/serve-review.mjs` | 没有 DSH 时的宿主 | serve `dir`、写 feedback、wake 落日志、版本令牌 | CLI | 不唤醒 Agent（没人可唤）—— 打印提示让人回对话 |
-| `scripts/review-host.mjs` | **宿主的生命周期，唯一实现**（Node CLI） | 写/校验 surface、起/复用宿主、判死活与**身份**、停干净、找 node、解析启动自证、越界出声 | `write` / `validate` / `state` / `alive` / `start` / `stop` / `open` ＋ `pid` / `report` / `match` / `constants`；入参是**一个 surface 路径** | **不认识任何 Skill 的业务**：不解释审的是什么，也不需要在替谁干活；文档内容由各家的 `surface_document()` 建 |
-| `scripts/lib/review_host.py` | **只是传输层**（Python） | spawn `review-host.mjs` + 解析 JSON + 映射名字 | 同名函数给 Python 调用方；只有 `node_binary()` 留在这一侧（怎么启动 CLI）；**开浏览器也归实现侧**（`launchBrowser()` / `--no-open`） | **判据一条都没有** —— 僵尸、身份、越界、日志解析全在 Node 侧（上面那一行） |
+| `contracts/review-surface.schema.json` | 审阅面契约 | `review-surface/2.0.0` 字段与语义 | 由校验门禁与双宿主读取 | 不表达业务审阅语义（页、章、版本、决定含义） |
+| `scripts/validate-surface.mjs` | 校验门禁 | 契约结构、路径包含性与注入点形态校验 | CLI 输出 JSON，非零退出即阻断 | 不评价业务审阅设计 |
+| `assets/annotate/annotate.js` | 网页批注脚本（单文件 Shadow DOM） | 四类批注采集、版本读取、草稿防抖保存与 `artifact-annotations/1` | 由宿主在 `annotate: true` 时内联（规范见 [annotate.md](annotate.md)） | 不直接写盘或唤醒，全部通过通信桥收发 |
+| `assets/review-bridge.js` | 统一通信桥 | `postMessage` / `fetch` 双传输、文件、资产、命令、唤醒与主题同步 | `window.ReviewBridge.connect()`（由宿主注入） | 不解释反馈结构或页面版本 |
+| `scripts/lib/review-command.mjs` | 位置信任命令传输 | `review-backend/1` 清单发现、`model_only_routes` 预拦截、进程限额与结构化回执 | `runBrowserCommand(surface, payload)`（双宿主复用） | 不硬编码下游后端，不执行项目或审阅面提供的路径 |
+| `scripts/open-artifact.mjs` | 独立 HTML 批注入口 | 写出 `review-surface.json`（`annotate: true`）、执行校验并输出下一步指引 | CLI | 不修改原 HTML 任何字节 |
+| `scripts/serve-review.mjs` | 无插件本地宿主 | 静态与 `Range` 流式服务、写盘 `feedback`/`draft`、唤醒日志与版本令牌 | CLI | 不内置业务语义 |
+| `scripts/review-host.mjs` | 本地宿主生命周期唯一实现（Node CLI） | 写/校验审阅面、按内容判活与身份复用、启停、后台 `wait` 唤醒与路径越界诊断 | `write`/`validate`/`open`/`wait`/`preempt`/`start`/`alive`/`stop` 等子命令 | 不耦合任何上游 Skill 业务结构 |
+| `scripts/lib/review_host.py` | Python 薄传输封装 | 调用 `review-host.mjs`、解析 JSON 并映射接口名 | 供 Python Skill 复用本地宿主生命周期 | 不重复实现进程判活、身份匹配或日志解析判据 |
 
-### 独立命令后端的接入方式（`review-backend.json`）
+### 独立命令后端接入（`review-backend.json`）
 
-各工作台 Skill（例如 `planners-note` 的 `planners-note/1` 与 `planners-board` 的 `planners-board/1`）在各自根目录提供 `review-backend.json`（`review-backend/1`），声明 `backend_id`、`runner`、`entry`（规范路径必须落在声明 Skill 自身目录内）、`args`、`model_only_routes` 与 `max_input_bytes`。`review-command.mjs` 仅扫描受信安装根发现这些清单，并在 `runBrowserCommand` 执行前拦截 `model_only_routes`、非人工 `author` 与路径/执行参数覆写。
+工作台 Skill（如 `planners-note/1`、`planners-board/1`）在各自根目录提供 `review-backend.json`（`review-backend/1`），声明 `backend_id`、`runner`、`entry`（规范路径必须落在声明 Skill 目录内）、`args`、可选 `model_only_routes` 与 `max_input_bytes`。`review-command.mjs` 仅扫描受信安装根发现这些清单，在执行前拦截 `model_only_routes`、非人工 `author` 以及路径/执行参数覆写。详见 [command-transport.md](command-transport.md)。
 
-### 为什么生命周期是 Node，而不是 Python
+### 为什么宿主生命周期收口在 Node
 
-缝的四块里三块本来就是 Node（契约 JSON、`validate-surface.mjs`、`serve-review.mjs`、桥），而
-**Node 是所有人的底线**：校验器与无插件宿主都是 Node CLI，连 Python 技能也要找到 node 才能用它们。
-生命周期放在 Python，就把纯 `.mjs` 的调用方（`planners-bypage` 全是 `.mjs`，而它的运行契约明确
-不许假定 `python3` 存在）关在门外；而它们**不能**再写一份 Node 生命周期 —— 那正是要消灭的
-"两份副本各自漂移"。**收到 Node，谁都不多一个依赖，Python 调用方也不必自己拼命令行。**
+校验门禁、本地宿主服务器与通信桥均以 Node 20+ 为共同运行底线。将生命周期逻辑唯一收口在 `scripts/review-host.mjs` 后，纯 `.mjs` 的 Skill 无需引入 `python3` 依赖，Python Skill 也通过无状态薄封装 `scripts/lib/review_host.py` 复用同一份判据，同时由 Node（libuv）自动回收子进程信号，从结构上消除跨语言副本漂移与僵尸进程误判。
 
-顺带少掉一个坑：Python 那份以前要自己防僵尸（`Popen` 之后不 `wait()` → 僵尸 → `os.kill(pid,0)`
-仍返回成功）。Node 的 libuv 自己收 SIGCHLD，实测子进程退出 400ms 后就是 ESRCH —— 这个坑在
-实现侧结构上不存在（`start` 里仍优先看句柄，因为那里需要**退出码**才能把"起不来"与"起来了但没自证"分开）。
+## 三、跨审阅接缝的三向数据流
 
-## 缝：三样东西跨过去
-
-| 方向 | 东西 |
+| 方向 | 传输内容 |
 |---|---|
-| Skill → 宿主 | surface 文件、页面与资产（在 `dir` 里） |
-| 宿主 → 页面 | `init`（nonce / assetBase / surface）、`changed`（哪些单位变了） |
-| 页面 → 宿主 | 文件/草稿写入、受限后端命令、唤醒 |
+| Skill → 宿主 | `review-surface.json`、入口页面与 `dir` 下的项目资产 |
+| 宿主 → 页面 | `init`（nonce / assetBase / surface / theme）、`review/changed`（watch 变更通知）与 `review/theme` |
+| 页面 → 宿主 | `write`（正式提交）、`draft`（暂存草稿）、`command`（受限命令）与 `wake`（唤醒对话） |
 
-保存与反馈分开。宿主可以转交受限命令，后端负责版本和任务；只有反馈或输出请求需要唤醒模型。接口及能力检查见 [command-transport.md](command-transport.md)。
+保存与反馈严格分离：持续编辑走受限命令后端并由后端控制版本与并发，仅当用户确认提交反馈或下达输出请求时才唤醒模型。
 
-## 安全：两条必须守住的线
+## 四、安全边界与运行时不变量
 
-1. **包含性**：`dir` 与反馈文件都必须落在 `project_root` 里，用 **realpath** 比对（符号链接能绕过字符串前缀比对）。
-   校验器与两个宿主都要查；宿主侧还要再查一次（不能只信校验器 —— surface 可能在起服务之后被改）。
-2. **往回的消息不可鉴权**：不透明 iframe 里 `event.origin` 是 `"null"`（所有 sandboxed/data:/file: 都是 `"null"`），**没有任何鉴别力**。只能用 `event.source === iframe.contentWindow` + 每次实例一个 nonce。桥就是这么做的。
+### 核心安全线
 
-## 接入 DSH 的硬要求（写给插件那边）
+1. **路径包含性（先存在再 `realpath`）**：`dir`、`entry`、`feedback`、`draft` 与 `watch` 均须落在 `project_root` 树内。校验顺序先判断目标是否存在，再用 `realpathSync` 比对规范路径（防止符号链接绕过字符串前缀检查）。校验门禁与双宿主各自独立执行该检查；回归测试须同时覆盖真实存在的越界目录与指向项目外的符号链接。
+2. **不透明 `iframe` 隔离与资产传输**：在 `sandbox="allow-scripts"`（无 `allow-same-origin`）的不透明 `iframe` 中，`event.origin` 恒为 `"null"` 且子资源直连 `/api/*` 会被跨站同源校验以 403 拦截并剥离 Cookie。因此通信桥源码必须由宿主内联注入，消息鉴权依靠 `event.source === iframe.contentWindow` 与单实例 `nonce`，资产字节经父页面代取后以 `postMessage(ArrayBuffer)` 传入并由子帧自行 `URL.createObjectURL`（`await review.asset(rel, { v })`）。
 
-- **标签类型必须声明 `multiple: true`，面必须从「每个标签自己的」navigation params 取**：一个会话共用一个「当前面」的存储，等于第二份审阅把第一份从人眼前顶掉（2026-10-21 之前的真实行为）；而只把标签改成多实例、仍从会话级的单一值取面，会变成"开了两个标签、显示同一份面"。
-- **`keepMounted: true` 是前置条件**：默认 falsy 时 tab 一切走 React 就卸载 → iframe 销毁 → 人写了一半的意见全丢。
-- **HTTP 端点必须挂在 `/api` 围栏下**（`ctx.connection.fetch.register`）。裸 `webServer.register({kind:'prefix'})` 没有 Host/Origin 围栏也没有 cookie 校验 —— 任何你能访问的网页都能让浏览器对 loopback 盲发带副作用的请求。
-- **父页面创建的 `blob:` URL 不属于不透明 iframe**。资产字节经桥传入后，由 iframe 自己创建 URL；不得直接引用受宿主围栏限制的资产路由。
-- **推送**：宿主 SSE → 插件客户端 → 父页面 `postMessage` 转投。页面只换那一张图，不重载 iframe。
-- **`ctx.emit → ctx.remote.$on` 对第三方插件是关死的**，而且客户端 `$on` 不校验事件名 → 写错了会静默永不触发。别用。
+### DSH 侧栏宿主实现要求
 
-## 动了 X 会牵连什么
+- **多标签独立状态**：标签类型声明 `multiple: true`，且每个标签从自身的 navigation params 读取对应的 `审阅面（Review Surface）`，防止多审阅面共享单一会话状态导致互相覆盖。
+- **保持挂载**：注册标签时显式配置 `keepMounted: true`，避免切换标签页触发 React 卸载与 `iframe` 销毁而丢失未提交编辑。
+- **路由守卫**：HTTP 端点统一注册在 `/api` 认证与同源校验下，避免裸前缀路由暴露于本机跨站请求。
+- **跨副本通信桥校验**：当多个运行目录同时存在 `review-bridge.js` 时，按全部候选文件 `stat` 取 `mtime` 最新版本并记录告警；内联前核对桥 API 表面（`connect`/`VERSION`/`asset`/`read`/`readText`/`write`/`wake`/`upload`/`on`），缺失任何方法即拒绝内联并明示来源路径。
+- **增量推送**：经宿主 SSE → 插件客户端 → 父页面 `postMessage` 转发 `review/changed`，页面按需局部更新而不整帧重载。
+- **唤醒幂等与序列核验**：唤醒去重键包含本次 `write` 的 payload 哈希（无前置写入的唤醒每次分配独立标识），保证新提交不会因唤醒文案相同而被去重吞掉；送达核验记录调用前的最大会话序列号并仅认可 `seq > before` 的新记录，按「已进回合 / 已入队 / 重复 / 未送达」如实回传状态。
 
-| 你要改 | 该动哪里 | 会牵连什么 |
+### 本地宿主与注入包维护不变量
+
+- **流式 `Range` 与异常隔离（`serve-review.mjs`）**：非 HTML 资源先 `statSync`，对 0 字节文件与 `HEAD` 请求不建流，对 `GET` 与 `Range` 统一使用 `createReadStream` 等待 `'open'` 事件后再发响应头（首字节前读盘失败返回 500），监听连接关闭立即销毁流并静默处理正常断连（`EPIPE` / `ECONNRESET` / `ERR_STREAM_PREMATURE_CLOSE`）；请求处理外层统一捕获畸形 URI（回 400）与未捕获异常。
+- **防云盘节点替换的日志追加（`review-host.mjs`）**：通过 `--log <path>` 传入日志路径，诊断与退出线索每次按路径重新打开并以 `appendFileSync` 写入纯文本时间戳行，防止云盘同步替换文件 inode 后旧句柄日志丢失，且不输出单行合法 JSON 以保持启动自证解析契约。
+- **内联包注入点自洁**：所有会被宿主内联进 HTML 的脚本（`review-bridge.js`、`annotate.js` 等），其源码与注释中不得出现自身注入点字面量（如双花括号占位文本），以免内联后触发「占位符残留」检查误报。
+- **兼容层令牌自洽检查**：维护过渡兼容层 `assets/dsh-tokens.css` 时，升级 DSH 后重新运行 `scripts/vendor_dsh_tokens.py` 解析运行时派生变量并自动核验全量 `var()` 引用闭合；`annotate.js` 的 Shadow DOM 令牌以 `assets/workbench-tokens.css` 为唯一真源，通过 `scripts/sync-annotate-tokens.mjs --check` 守卫零漂移。
+
+## 五、变更影响矩阵
+
+| 修改对象 | 需同步文件 | 影响范围 |
 |---|---|---|
-| 契约字段 | schema + 校验器 | 所有 Skill 的 surface 与两个宿主；**桥的 API 也在这条线上** |
-| 桥的 API | `assets/review-bridge.js` | 每个审阅目录里的副本（校验器报 `bridge_stale` 挡住），以及所有 Skill 的页面 |
-| 包含性规则 | 校验器 + 两个宿主 | 安全面；改前先想清楚能不能被绕过 |
-| 新增宿主（除 DSH 与本地服务器） | 本文件 + SKILL.md | 新宿主必须实现同样三件事，页面不用改 |
-| 批注层 / 它的注入点 | `assets/annotate/annotate.js` + 两个宿主的注入实现 | 所有 `annotate: true` 的面；它自己带版本与草稿协议（[annotate.md](annotate.md)） |
-| 定多个面怎么共处（能开几个、谁关、归哪个对话） | 本文件 + SKILL.md 的「多个面、多个对话」 | 这是**宿主语义**，不进 schema：加字段会把宿主的实现选择写进契约 |
+| 审阅面契约字段 | `contracts/review-surface.schema.json` + `scripts/validate-surface.mjs` | 全部上游 Skill 审阅面与双宿主实现 |
+| 通信桥 API | `assets/review-bridge.js` | 全部依赖通信桥的页面与 DSH 宿主 API 表面检查 |
+| 路径包含性规则 | 校验门禁 + 双宿主 | 安全边界，须补齐越界目录与符号链接回归用例 |
+| 网页批注脚本或注入点 | `assets/annotate/annotate.js` + 双宿主注入逻辑 | 全部 `annotate: true` 的审阅面（协议见 [annotate.md](annotate.md)） |
+| 多面共处与对话隔离规则 | 本文件 + [integration-guide.md](integration-guide.md) | 属于宿主语义，不写入审阅面 Schema |
 
-## 同一件事的两个真相源（故意分开）
+## 六、单一真源原则与已知开放缺口
 
-- **契约**只有 schema 一份；Skill 的文档只描述**自己怎么用它**，不重述字段。
-- **桥**的真相源在本模组，且**只有这一份**：宿主把它注入到 serve 出去的 HTML 里（页面只留 `{{REVIEW_BRIDGE}}` 注入点，换成**源码内联**或 URL 由宿主决定）。**不做副本**，也不给帧一个 `/api` 下的 `<script src>` —— 不透明帧取不到它（实测 403）。
-
-**注入点的写法只有一种**：`{{REVIEW_BRIDGE}}` **裸着独占一行**。宿主原地替换它，放进 `src=` 或 `<script>` 里都会把标签撑破（两种都真的发生过，校验器现在拦 `bridge_placeholder_not_bare` / `bridge_placeholder_multiple`）。
-**缺注入点不再是错误**（2026-11）：两个宿主都会把整段脚本补在 `</body>` 前 —— 这样一份普通产物不用改一行就能被审。校验器只报 `bridge_placeholder_absent` 警告（老宿主仍会 409）。
-批注层同理，额外有一个 `{{REVIEW_ANNOTATE}}` 注入点；`annotate: true` 时宿主内联 `assets/annotate/annotate.js`，它自己的注入点同样必须裸且只一次。
-
-## 退役
-
-- 通用 Markdown 编辑已独立为 `00-system/planners-note`（`planners-note/1`，原 `00-system/planners-doc-workbench` 已归档至 `_archive/skills-retired-2026-12-02/`）：旧手写 `contenteditable` 前端、工作台内核、旧 `planners-doc` 契约与 `/1`→`/2` 迁移器已从 `planners-review-core` 移除，底座只保留基于位置信任 `review-backend.json` 的命令传输。
-- `content-workbench/1`（2026-11-21 退役）：前代按页指纹的 `render-content-review.mjs` / `content-workbench.mjs` / `content-snapshot.mjs` 已退役。
-- `review-surface/1.0.0`（2026-09-26 退役）：它试图让宿主理解审阅语义（`unit` / `version` / `decisions` / `required_decisions` / `assets`），与"能力、内容、文件结构归 Skill"的裁定相悖。归档在 `_archive/review-surface-1.0.0-retired-2026-09-26/`。
-
-## 已知缺口（记着，暂时不做）
-
-- **`dir` 只能取"页面与它要读的东西的最近公共祖先"，往往是项目根 → 整个项目根都在 serve 范围里**（第二家 video-craft 实测：含 GB 级素材与 `composition/`）。包含性校验管住了**越界**，没管住**暴露面**。危害有界（宿主绑 `127.0.0.1`、只服务本机、页面是自己人写的），但这是一条真缺口。
-  **要补的话**：surface 上加一个"只 serve 这几棵子树"或一个 `hide` 列表。**用户 2026-09-26 明确说暂时先不改** —— 先记在这里，别忘。
-- `write` / `draft` 仍是覆盖写；持续编辑或并发追加走命令后端的持久化回执，不通过读回合并覆盖来承诺安全。
+- **契约唯一真源**：字段定义仅维护在 `contracts/review-surface.schema.json`，接入文档不重复缓存字段列表。
+- **通信桥唯一真源**：脚本仅存于 `assets/review-bridge.js`，由宿主在加载期按入口注入点替换（接入写法见 [integration-guide.md](integration-guide.md)），杜绝页面副本漂移。
+- **已知缺口**：
+  - 当前 `dir` 通常取页面与引用资产的最近公共祖先（有时即项目根目录）；路径包含性校验可防越界逃逸，但尚未提供目录子树白名单或隐藏列表来进一步收窄本机回环暴露面。
+  - `write` / `draft` 保持整文件覆盖语义；需要持续编辑或并发追加的场景统一走`命令后端（Command Backend）`的持久化回执。

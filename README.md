@@ -21,9 +21,9 @@
   有 DSH 侧栏插件 → 审阅面直接嵌进 DSH 右侧栏，点提交自动唤醒对话
   无插件任意平台  → 启动本地浏览器审阅并在后台 wait 监听，点提交同样自动唤醒原对话
 
-场景 B · 给任意现成 HTML 网页一键加空间批注（零改动原文件）
+场景 B · 给任意现成 HTML 网页一键开启网页批注（零改动原文件）
   手里的报告 / 原型 / 落地页 HTML
-    → 生成配套批注配置（原 HTML 一字节不动）
+    → 生成配套审阅面配置（原 HTML 一字节不动）
     → 在网页里直接改字、点选元素、框选区域或划词写批注
     → 点提交自动唤醒对话并交给 AI 精准返修
 ```
@@ -37,7 +37,7 @@
 
 | 你的当下场景 | 用哪个 Skill | 原因 |
 | --- | --- | --- |
-| 手头有现成 HTML 报告/网页/原型，想直接在页面上点选、框选或改字批注 | **本 Skill (`planners-review-core`)** | 不修改原 HTML 代码，一键加上空间批注浮栏并提交返修 |
+| 手头有现成 HTML 报告/网页/原型，想直接在页面上点选、框选或改字批注 | **本 Skill (`planners-review-core`)** | 不修改原 HTML 代码，一键开启网页批注浮栏并提交返修 |
 | 作为其他审阅型 Skill（如 `planners-note`、`planners-board`）的配套运行底座 | **本 Skill (`planners-review-core`)** | 提供统一网页桥接与本地浏览器宿主能力 |
 | 想编辑 Markdown 文章、提案主线并做红绿内联修订 | [`planners-note`](https://github.com/thePlannerIvan/planners-note) | 专为纯净 `.md` 文档设计的所见即所得协作编辑器 |
 | 要从零制作商业信息图或可导出 PPTX 的多页提案画布 | [`planners-board`](https://github.com/thePlannerIvan/planners-board) | 专攻矢量画布、图表插槽与 PPTX/PDF 交付 |
@@ -105,24 +105,25 @@ node scripts/review-host.mjs start path/to/review-surface.json
 ```text
 planners-review-core/
 ├── SKILL.md
-├── GOTCHAS.md
+├── GLOSSARY.md
 ├── SECURITY.md
+├── docs/adr/                           # 核心架构决策记录
 ├── contracts/
 │   └── review-surface.schema.json      # review-surface/2.0.0 权威契约
 ├── assets/
-│   ├── review-bridge.js                # 双宿主运行时桥
+│   ├── review-bridge.js                # 双宿主运行时通信桥
 │   ├── workbench-tokens.css            # 工作台 Layer-1 设计令牌副本（同步至 annotate.js）
 │   ├── dsh-tokens.css                  # 下游兼容层视觉令牌（过渡保留）
-│   └── annotate/                       # 无依赖 HTML 产物标注脚本（artifact-annotations/1）
+│   └── annotate/                       # 无依赖 HTML 网页批注脚本（artifact-annotations/1）
 ├── scripts/
-│   ├── open-artifact.mjs               # 任意 HTML 一键建批注面入口
-│   ├── validate-surface.mjs            # surface 结构与包含性校验器
+│   ├── open-artifact.mjs               # 任意 HTML 一键生成网页批注审阅面入口
+│   ├── validate-surface.mjs            # 审阅面结构与包含性校验门禁
 │   ├── review-host.mjs                 # 本地宿主生命周期唯一 CLI
 │   ├── serve-review.mjs                # 无 DSH 插件时的本地浏览器宿主
-│   ├── sync-annotate-tokens.mjs        # 工作台令牌同步进 annotate.js 与零漂移校验
+│   ├── sync-annotate-tokens.mjs        # 工作台令牌同步进 annotate.js 与零漂移守卫
 │   └── lib/                            # review-command.mjs 与 Python review_host.py 封装
 ├── evals/                              # JS + Python 回归测试集
-└── references/                         # 接缝架构、命令传输与批注规范
+└── references/                         # 接缝架构、接入指南、命令传输与网页批注规范
 ```
 
 ### 回归测试
@@ -152,4 +153,4 @@ npm run test:python                     # Python 传输层与宿主生命周期�
 
 ## English Summary
 
-Planners Review Core is the shared dual-host review bridge for AI workflows and a one-command spatial annotation tool for any standalone HTML page. It renders interactive review surfaces inside DSH sidebars or zero-plugin local browsers, and lets users directly edit text, select elements, or draw region comments on existing HTML files without modifying the original HTML bytes.
+Planners Review Core is the shared dual-host review seam for AI workflows and a one-command Artifact Annotation entry for any standalone HTML page. It renders interactive review surfaces inside DSH sidebars or zero-plugin local browsers, and lets users directly edit text, select elements, or draw region comments on existing HTML files without modifying the original HTML bytes.
