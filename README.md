@@ -10,6 +10,16 @@
 
 ---
 
+<p align="center">
+  <a href="https://demyth.info/skills/#planners-review-core" title="在 Planner's Desk 展厅查看完整说明与安装">
+    <img src="https://demyth.info/skills/media/planners-review-core-preview-v1.webp" alt="Planners Review Core 产品交互演示：任意网页，一键框选批注" width="100%" />
+  </a>
+</p>
+
+<p align="center">
+  <em>任意网页，一键框选批注：不改原 HTML · 意见直回 Agent · <a href="https://demyth.info/skills/#planners-review-core">在 Planner's Desk 展厅查看完整说明与安装 ↗</a></em>
+</p>
+
 ## 一句话看懂：它帮你做什么
 
 平时让 AI 写网页、做报告或画图，最头疼的是“只能靠打字形容哪里要改”（例如“第三行左边那个蓝框往右挪一点”），或者没有桌面端侧栏插件时，交互审阅页面根本打不开。
