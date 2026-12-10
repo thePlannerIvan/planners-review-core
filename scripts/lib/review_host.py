@@ -75,9 +75,12 @@ def node_binary():
         managed.extend(Path(path) for path in glob.glob(str(home/pattern[2:])))
 
     def release_key(path):
-        numbers = [int(part) for part in re.findall(r'\d+', path.parent.parent.name)]
+        version_dir = path.parent.parent
+        if version_dir.name == 'installation':
+            version_dir = version_dir.parent
+        numbers = [int(part) for part in re.findall(r'\d+', version_dir.name)]
         return numbers or [0]
-    for candidate in sorted([path for path in managed if path.exists()], key=release_key):
+    for candidate in sorted([path for path in managed if path.exists()], key=release_key, reverse=True):
         return str(candidate)
     raise ValueError('找不到 node 可执行文件（生命周期实现 review-host.mjs 要它）。装 Node.js，'
                      '或设 REVIEW_CORE_NODE 指向它。找过：PATH、/opt/homebrew/bin、/usr/local/bin、'

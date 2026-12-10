@@ -14,6 +14,7 @@ const BACKEND_ID_RE = /^[a-z0-9-]+\/[0-9]+$/;
 const CATEGORY_DIR_RE = /^\d{2}-/;
 const DEFAULT_MAX_INPUT_BYTES = 16 * 1024 * 1024;
 const OUTPUT_LIMIT = 4 * 1024 * 1024;
+const MAX_PAYLOAD_DEPTH = 64;
 const TIMEOUT_MS = 20000;
 const DEFAULT_WORKER_IDLE_MS = 10 * 60 * 1000;
 const WORKER_SHUTDOWN_GRACE_MS = 1000;
@@ -301,7 +302,7 @@ function invoke(bin, args, input, { runner = 'python3', env = process.env } = {}
   });
 }
 
-function buildManifestSpawn(manifest, surface, root, dir) {
+function expandManifestArgs(manifest, surface, root, dir) {
   const tokens = {
     '{root}': root,
     '{project_root}': root,
@@ -325,15 +326,23 @@ function buildManifestSpawn(manifest, surface, root, dir) {
     }
     return out;
   });
-  const spawnArgs = hasExplicitTarget
-    ? [manifest.entry, ...expanded]
-    : [manifest.entry, '--root', root, ...expanded];
+  return hasExplicitTarget ? expanded : ['--root', root, ...expanded];
+}
+
+function buildManifestSpawn(manifest, surface, root, dir) {
+  const spawnArgs = [manifest.entry, ...expandManifestArgs(manifest, surface, root, dir)];
   const bin = runnerBin(manifest.runner);
   const env = {
     ...process.env,
     ...surfaceEnvOf(surface, root, dir),
   };
   return { bin, spawnArgs, env };
+}
+
+function buildWorkerArgs(manifest, surface, root, dir, browser) {
+  const expanded = expandManifestArgs(manifest, surface, root, dir)
+    .filter((arg) => arg !== '--command-json' && arg !== '--worker-stdio' && arg !== '--browser');
+  return [...expanded, '--worker-stdio', ...(browser ? ['--browser'] : [])];
 }
 
 const workers = new Map();
@@ -357,11 +366,26 @@ function runnerUnavailableReceipt(runner) {
     : failure('command_unavailable', `Cannot start the configured ${runner} runner`);
 }
 
+function isWorkerDeadBeforeWrite(entry) {
+  if (!entry || entry.closed || entry.closing) return true;
+  const { child } = entry;
+  if (!child || child.exitCode !== null || child.signalCode !== null || child.killed) return true;
+  if (!child.stdin || child.stdin.destroyed || child.stdin.writableEnded || !child.stdin.writable) return true;
+  if (typeof child.pid === 'number') {
+    try {
+      process.kill(child.pid, 0);
+    } catch (err) {
+      if (err?.code === 'ESRCH') return true;
+    }
+  }
+  return false;
+}
+
 function settlePending(entry, outcome) {
-  for (const [id, req] of entry.pending.entries()) {
-    entry.pending.delete(id);
-    clearTimeout(req.timer);
-    req.resolve(outcome);
+  entry.writeQueue.length = 0;
+  entry.stdinBlocked = false;
+  for (const req of [...entry.pending.values()]) {
+    req.settle(outcome);
   }
 }
 
@@ -384,11 +408,13 @@ function closeWorker(entry, reason = 'shutdown', { graceMs = WORKER_SHUTDOWN_GRA
   entry.closeReason = reason;
   clearTimeout(entry.idleTimer);
   entry.idleTimer = null;
+  entry.writeQueue.length = 0;
+  entry.stdinBlocked = false;
   if (workers.get(entry.key) === entry) workers.delete(entry.key);
 
   if (entry.pending.size > 0) {
     settlePending(entry, {
-      __unexpectedExit: false,
+      __preWriteDead: false,
       receipt: failure('worker_shutdown', 'Command worker shut down'),
     });
   }
@@ -437,8 +463,10 @@ function failAllAndKill(entry, receipt) {
   entry.closing = true;
   clearTimeout(entry.idleTimer);
   entry.idleTimer = null;
+  entry.stdoutChunks.length = 0;
+  entry.stdoutLineBytes = 0;
   if (workers.get(entry.key) === entry) workers.delete(entry.key);
-  settlePending(entry, { __unexpectedExit: false, receipt });
+  settlePending(entry, { __preWriteDead: false, receipt });
   if (!entry.closed) {
     try { entry.child.kill('SIGKILL'); } catch { /* ignore */ }
   }
@@ -458,24 +486,63 @@ function handleWorkerLine(entry, line) {
   }
   const req = entry.pending.get(msg.id);
   if (!req) return;
-  entry.pending.delete(msg.id);
-  clearTimeout(req.timer);
-  if (entry.pending.size === 0 && !entry.closing && !entry.closed) {
-    scheduleWorkerIdle(entry);
-  }
   if (!isValidReceipt(msg.receipt)) {
-    req.resolve({
-      __unexpectedExit: false,
+    req.settle({
+      __preWriteDead: false,
       receipt: failure('command_invalid_response', 'Command processor returned an invalid result envelope'),
     });
     return;
   }
-  req.resolve({ __unexpectedExit: false, receipt: msg.receipt });
+  req.settle({ __preWriteDead: false, receipt: msg.receipt });
 }
 
-function spawnWorker(key, manifest, root, browser, idleMs) {
+function flushWriteQueue(entry) {
+  while (!entry.stdinBlocked && entry.writeQueue.length > 0) {
+    if (entry.closed || entry.closing) {
+      entry.writeQueue.length = 0;
+      return;
+    }
+    const req = entry.writeQueue.shift();
+    if (req.settled) continue;
+    if (isWorkerDeadBeforeWrite(entry)) {
+      const receipt = entry.spawnError
+        ? runnerUnavailableReceipt(entry.runner)
+        : failure('command_invalid_response', 'Command worker stdin is closed');
+      failAllAndKill(entry, receipt);
+      return;
+    }
+    const line = req.line;
+    req.line = null;
+    req.written = true;
+    let canContinue = false;
+    try {
+      // Once stdin.write is invoked, the request MUST NOT be automatically replayed.
+      canContinue = entry.child.stdin.write(line, 'utf8', (err) => {
+        if (!err) return;
+        if (entry.child.pid === undefined && !entry.closed) return;
+        const receipt = entry.spawnError
+          ? runnerUnavailableReceipt(entry.runner)
+          : failure('command_invalid_response', 'Command processor did not return JSON');
+        failAllAndKill(entry, receipt);
+      });
+    } catch {
+      const receipt = entry.spawnError
+        ? runnerUnavailableReceipt(entry.runner)
+        : failure('command_invalid_response', 'Command processor did not return JSON');
+      failAllAndKill(entry, receipt);
+      return;
+    }
+    if (entry.closing || entry.closed) return;
+    if (!canContinue) {
+      entry.stdinBlocked = true;
+      break;
+    }
+  }
+}
+
+function spawnWorker(key, manifest, root, browser, idleMs, workerArgs) {
   const bin = runnerBin(manifest.runner);
-  const spawnArgs = [manifest.entry, '--root', root, '--worker-stdio', ...(browser ? ['--browser'] : [])];
+  const spawnArgs = [manifest.entry, ...workerArgs];
   const env = { ...process.env, PLANNERS_PROJECT_ROOT: root };
   const child = spawn(bin, spawnArgs, { shell: false, env, stdio: ['pipe', 'pipe', 'pipe'] });
 
@@ -489,8 +556,10 @@ function spawnWorker(key, manifest, root, browser, idleMs) {
     bin,
     child,
     pending: new Map(),
-    stdoutBuffer: '',
-    stdoutBytes: 0,
+    writeQueue: [],
+    stdinBlocked: false,
+    stdoutChunks: [],
+    stdoutLineBytes: 0,
     idleTimer: null,
     idleMs,
     closed: false,
@@ -507,29 +576,56 @@ function spawnWorker(key, manifest, root, browser, idleMs) {
     entry.idleTimer = null;
     if (workers.get(key) === entry) workers.delete(key);
     settlePending(entry, {
-      __unexpectedExit: false,
+      __preWriteDead: false,
       receipt: runnerUnavailableReceipt(entry.runner),
     });
   });
 
   child.stdin.on('error', () => { /* close/write callback settles pending requests */ });
+  child.stdin.on('drain', () => {
+    entry.stdinBlocked = false;
+    flushWriteQueue(entry);
+  });
   child.stderr.on('data', () => { /* drain stderr so child never blocks on pipe buffer */ });
 
-  child.stdout.setEncoding('utf8');
-  child.stdout.on('data', (chunk) => {
-    entry.stdoutBytes += Buffer.byteLength(chunk, 'utf8');
-    if (entry.stdoutBytes > OUTPUT_LIMIT) {
-      failAllAndKill(entry, failure('command_output_limit', 'Command processor output is too large'));
-      return;
-    }
-    entry.stdoutBuffer += chunk;
-    let nl;
-    while ((nl = entry.stdoutBuffer.indexOf('\n')) !== -1) {
-      const line = entry.stdoutBuffer.slice(0, nl);
-      entry.stdoutBuffer = entry.stdoutBuffer.slice(nl + 1);
-      entry.stdoutBytes = Buffer.byteLength(entry.stdoutBuffer, 'utf8');
+  child.stdout.on('data', (rawChunk) => {
+    if (entry.closing || entry.closed) return;
+    const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk, 'utf8');
+    let offset = 0;
+    while (offset < chunk.length) {
+      if (entry.closing || entry.closed) break;
+      const nl = chunk.indexOf(0x0a, offset);
+      if (nl === -1) {
+        const part = offset === 0 ? chunk : chunk.subarray(offset);
+        entry.stdoutLineBytes += part.length;
+        if (entry.stdoutLineBytes > OUTPUT_LIMIT) {
+          failAllAndKill(entry, failure('command_output_limit', 'Command processor output is too large'));
+          return;
+        }
+        entry.stdoutChunks.push(part);
+        break;
+      }
+      const partLen = nl - offset;
+      const totalLineBytes = entry.stdoutLineBytes + partLen;
+      if (totalLineBytes > OUTPUT_LIMIT) {
+        failAllAndKill(entry, failure('command_output_limit', 'Command processor output is too large'));
+        return;
+      }
+      let lineBuf;
+      if (entry.stdoutChunks.length === 0) {
+        lineBuf = chunk.subarray(offset, nl);
+      } else {
+        if (partLen > 0) entry.stdoutChunks.push(chunk.subarray(offset, nl));
+        lineBuf = Buffer.concat(entry.stdoutChunks, totalLineBytes);
+        entry.stdoutChunks.length = 0;
+      }
+      entry.stdoutLineBytes = 0;
+      offset = nl + 1;
+
+      const line = lineBuf.toString('utf8');
       if (!line.trim()) continue;
       handleWorkerLine(entry, line);
+      if (entry.closing || entry.closed) break;
     }
   });
 
@@ -537,15 +633,19 @@ function spawnWorker(key, manifest, root, browser, idleMs) {
     entry.closed = true;
     clearTimeout(entry.idleTimer);
     entry.idleTimer = null;
+    entry.stdoutChunks.length = 0;
+    entry.stdoutLineBytes = 0;
+    entry.writeQueue.length = 0;
+    entry.stdinBlocked = false;
     if (workers.get(key) === entry) workers.delete(key);
     if (entry.pending.size > 0) {
       if (entry.spawnError) {
-        settlePending(entry, { __unexpectedExit: false, receipt: runnerUnavailableReceipt(entry.runner) });
+        settlePending(entry, { __preWriteDead: false, receipt: runnerUnavailableReceipt(entry.runner) });
       } else if (entry.closeReason === 'shutdown') {
-        settlePending(entry, { __unexpectedExit: false, receipt: failure('worker_shutdown', 'Command worker shut down') });
+        settlePending(entry, { __preWriteDead: false, receipt: failure('worker_shutdown', 'Command worker shut down') });
       } else {
         settlePending(entry, {
-          __unexpectedExit: true,
+          __preWriteDead: false,
           receipt: failure('command_invalid_response', 'Command processor did not return JSON'),
         });
       }
@@ -557,11 +657,21 @@ function spawnWorker(key, manifest, root, browser, idleMs) {
 
 function sendWorkerRequest(entry, requestEnv, payload, { timeoutMs = TIMEOUT_MS } = {}) {
   return new Promise((resolveReq) => {
-    if (entry.closed || entry.closing || !entry.child.stdin || entry.child.stdin.destroyed || !entry.child.stdin.writable) {
+    if (isWorkerDeadBeforeWrite(entry)) {
+      if (workers.get(entry.key) === entry) workers.delete(entry.key);
       resolveReq({
-        __unexpectedExit: true,
+        __preWriteDead: true,
         receipt: failure('command_invalid_response', 'Command worker stdin is closed'),
       });
+      return;
+    }
+
+    let line;
+    const id = randomUUID();
+    try {
+      line = JSON.stringify({ id, env: requestEnv, payload }) + '\n';
+    } catch {
+      resolveReq({ __preWriteDead: false, receipt: failure('command_shape', 'Command must be JSON serializable') });
       return;
     }
 
@@ -569,38 +679,36 @@ function sendWorkerRequest(entry, requestEnv, payload, { timeoutMs = TIMEOUT_MS 
     entry.idleTimer = null;
     entry.child.ref?.();
 
-    const id = randomUUID();
-    const timer = setTimeout(() => {
-      if (!entry.pending.has(id)) return;
-      entry.pending.delete(id);
-      resolveReq({ __unexpectedExit: false, receipt: failure('command_timeout', 'Command processor timed out') });
+    const req = {
+      id,
+      line,
+      written: false,
+      settled: false,
+      timer: null,
+      settle(outcome) {
+        if (req.settled) return;
+        req.settled = true;
+        req.line = null;
+        clearTimeout(req.timer);
+        entry.pending.delete(id);
+        const qIdx = entry.writeQueue.indexOf(req);
+        if (qIdx !== -1) entry.writeQueue.splice(qIdx, 1);
+        if (entry.pending.size === 0 && !entry.closing && !entry.closed) {
+          scheduleWorkerIdle(entry);
+        }
+        resolveReq(outcome);
+      },
+    };
+
+    req.timer = setTimeout(() => {
+      if (req.settled) return;
+      req.settle({ __preWriteDead: false, receipt: failure('command_timeout', 'Command processor timed out') });
       failAllAndKill(entry, failure('command_invalid_response', 'Command worker terminated after timeout'));
     }, timeoutMs);
 
-    entry.pending.set(id, { resolve: resolveReq, timer });
-
-    let line;
-    try {
-      line = JSON.stringify({ id, env: requestEnv, payload }) + '\n';
-    } catch {
-      entry.pending.delete(id);
-      clearTimeout(timer);
-      if (entry.pending.size === 0 && !entry.closing && !entry.closed) scheduleWorkerIdle(entry);
-      resolveReq({ __unexpectedExit: false, receipt: failure('command_shape', 'Command must be JSON serializable') });
-      return;
-    }
-
-    entry.child.stdin.write(line, (err) => {
-      if (err && entry.pending.has(id)) {
-        entry.pending.delete(id);
-        clearTimeout(timer);
-        if (workers.get(entry.key) === entry) workers.delete(entry.key);
-        resolveReq({
-          __unexpectedExit: true,
-          receipt: failure('command_invalid_response', 'Command processor did not return JSON'),
-        });
-      }
-    });
+    entry.pending.set(id, req);
+    entry.writeQueue.push(req);
+    flushWriteQueue(entry);
   });
 }
 
@@ -608,25 +716,31 @@ async function runWorkerCommand(manifest, surface, root, dir, payload, options =
   const browser = options?.browser !== false;
   const idleMs = resolveWorkerIdleMs(options);
   const timeoutMs = Number.isFinite(options?.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : TIMEOUT_MS;
-  const key = `${manifest.backend_id}\0${root}\0${browser ? '1' : '0'}`;
+  const workerArgs = buildWorkerArgs(manifest, surface, root, dir, browser);
+  const key = `${manifest.backend_id}\0${root}\0${browser ? '1' : '0'}\0${JSON.stringify(workerArgs)}`;
   const requestEnv = surfaceEnvOf(surface, root, dir);
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     let entry = workers.get(key);
-    if (entry && (entry.closed || entry.closing || entry.entry !== manifest.entry || entry.runner !== manifest.runner)) {
+    if (entry && isWorkerDeadBeforeWrite(entry)) {
+      if (workers.get(key) === entry) workers.delete(key);
+      if (!entry.closed && !entry.closing) await closeWorker(entry, 'dead');
+      entry = null;
+    } else if (entry && (entry.entry !== manifest.entry || entry.runner !== manifest.runner)) {
       if (!entry.closed && !entry.closing) await closeWorker(entry, 'replaced');
       entry = null;
     }
     const reused = Boolean(entry);
     if (!entry) {
-      entry = spawnWorker(key, manifest, root, browser, idleMs);
+      entry = spawnWorker(key, manifest, root, browser, idleMs, workerArgs);
       workers.set(key, entry);
     } else {
       entry.idleMs = idleMs;
     }
 
     const outcome = await sendWorkerRequest(entry, requestEnv, payload, { timeoutMs });
-    if (outcome.__unexpectedExit && reused && attempt === 0) {
+    if (outcome.__preWriteDead && reused && attempt === 0) {
+      if (workers.get(key) === entry) workers.delete(key);
       continue;
     }
     return outcome.receipt;
@@ -638,6 +752,47 @@ export async function shutdownWorkers({ graceMs = WORKER_SHUTDOWN_GRACE_MS } = {
   const active = [...workers.values()];
   const pendingCloses = active.map((entry) => closeWorker(entry, 'shutdown', { graceMs }));
   await Promise.all([...closingWorkers, ...pendingCloses]);
+}
+
+function validatePayloadSecurity(rootPayload) {
+  const visited = new Set();
+  const stack = [{ value: rootPayload, depth: 0 }];
+  while (stack.length > 0) {
+    const { value, depth } = stack.pop();
+    if (value === null || typeof value !== 'object') continue;
+    if (depth > MAX_PAYLOAD_DEPTH) {
+      return failure('command_shape', 'Command nesting depth exceeds limit');
+    }
+    if (visited.has(value)) continue;
+    visited.add(value);
+
+    if (Array.isArray(value)) {
+      for (let i = value.length - 1; i >= 0; i -= 1) {
+        const item = value[i];
+        if (item !== null && typeof item === 'object') {
+          stack.push({ value: item, depth: depth + 1 });
+        }
+      }
+      continue;
+    }
+
+    if (Object.hasOwn(value, 'author') && value.author !== 'human') {
+      return failure('browser_author', 'Browser commands cannot act as a model');
+    }
+    for (const key of OVERRIDES) {
+      if (Object.hasOwn(value, key)) {
+        return failure('command_override', 'Command cannot override host paths or execution settings');
+      }
+    }
+    const keys = Object.keys(value);
+    for (let i = keys.length - 1; i >= 0; i -= 1) {
+      const child = value[keys[i]];
+      if (child !== null && typeof child === 'object') {
+        stack.push({ value: child, depth: depth + 1 });
+      }
+    }
+  }
+  return null;
 }
 
 /** Browser-only transport. Models must use the backend CLI directly. */
@@ -664,14 +819,8 @@ export async function runBrowserCommand(surface, payload, options = {}) {
     return failure('command_operation', `Browser commands cannot execute model-only route "${blockedAction}"`);
   }
 
-  if ((Object.hasOwn(payload, 'author') && payload.author !== 'human')
-      || (body !== undefined && Object.hasOwn(body, 'author') && body.author !== 'human')) {
-    return failure('browser_author', 'Browser commands cannot act as a model');
-  }
-  if (OVERRIDES.some((key) => Object.hasOwn(payload, key))
-      || (body !== undefined && OVERRIDES.some((key) => Object.hasOwn(body, key)))) {
-    return failure('command_override', 'Command cannot override host paths or execution settings');
-  }
+  const securityError = validatePayloadSecurity(payload);
+  if (securityError) return securityError;
 
   let input;
   try { input = JSON.stringify(payload); }

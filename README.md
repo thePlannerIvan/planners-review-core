@@ -123,7 +123,6 @@ planners-review-core/
 ├── assets/
 │   ├── review-bridge.js                # 双宿主运行时通信桥
 │   ├── workbench-tokens.css            # 工作台 Layer-1 设计令牌副本（同步至 annotate.js）
-│   ├── dsh-tokens.css                  # 下游兼容层视觉令牌（过渡保留）
 │   └── annotate/                       # 无依赖 HTML 网页批注脚本（artifact-annotations/1）
 ├── scripts/
 │   ├── open-artifact.mjs               # 任意 HTML 一键生成网页批注审阅面入口
@@ -131,7 +130,7 @@ planners-review-core/
 │   ├── review-host.mjs                 # 本地宿主生命周期唯一 CLI
 │   ├── serve-review.mjs                # 无 DSH 插件时的本地浏览器宿主
 │   ├── sync-annotate-tokens.mjs        # 工作台令牌同步进 annotate.js 与零漂移守卫
-│   └── lib/                            # review-command.mjs 与 Python review_host.py 封装
+│   └── lib/                            # review-seam-core.mjs、review-command.mjs 与 Python review_host.py 封装
 ├── evals/                              # JS + Python 回归测试集
 └── references/                         # 接缝架构、接入指南、命令传输与网页批注规范
 ```

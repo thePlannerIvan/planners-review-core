@@ -254,7 +254,7 @@ async function startLocalHost(t, surfacePath) {
         try {
           const info = JSON.parse(m[0]);
           clearTimeout(timer);
-          done(info);
+          done({ ...info, exited });
         } catch { /* keep waiting */ }
       }
     });
@@ -498,6 +498,7 @@ test('annotate.js hides offline copy export sheet and disables submit cleanly wh
   await midPage.waitForFunction(() => window.ReviewAnnotate?.getState?.().connected === true);
   await annotateElement(midPage, '#m1', '中途断连测试');
   await fetch(`${new URL(hostInfo.url).origin}/__review/shutdown`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+  await hostInfo.exited;
   await midPage.evaluate(() => {
     document.getElementById('ra-host').shadowRoot.querySelector('.bar .submit').click();
   });

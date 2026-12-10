@@ -656,7 +656,10 @@
       sheetOpen: false,
       connected: false,
       baseVersion: null,
+      contentHash: '',
       bundleId: '',
+      submissionId: '',
+      subSeq: 0,
       loadedAt: new Date().toISOString(),
       draftStale: false
     };
@@ -1020,7 +1023,11 @@
 
     function setMode(mode) {
       if (mode === state.mode && mode !== 'edit') return;
-      if (state.mode === 'edit' && mode !== 'edit') finalizeEdits();
+      if (state.mode === 'edit' && mode !== 'edit') {
+        if (finalizeEdits()) { invalidateSubmissionId(); saveDraftSoon(); }
+        refreshChrome();
+        if (state.sheetOpen) renderSheet();
+      }
       state.mode = mode;
       state.hoverEl = null;
       state.drag = null;
@@ -1076,13 +1083,19 @@
 
     function finalizeEdit(el) {
       var original = state.originals.get(el);
-      if (!original) return;
+      if (!original) return false;
       var before = original.text;
       var after = el.textContent;
       if (oneLine(before) === oneLine(after)) {
-        if (state.edits.has(el)) state.edits.delete(el);
-        return;
+        if (state.edits.has(el)) {
+          state.edits.delete(el);
+          return true;
+        }
+        return false;
       }
+      var prev = state.edits.get(el);
+      var markupChanged = fingerprint(original.html) !== fingerprint(el.innerHTML);
+      if (prev && prev.after === after && prev.markupChanged === markupChanged) return false;
       var ops = diffOps(before, after);
       state.edits.set(el, {
         el: el,
@@ -1090,18 +1103,24 @@
         after: after,
         ops: ops.slice(0, 120),
         opsTruncated: ops.length > 120,
-        markupChanged: fingerprint(original.html) !== fingerprint(el.innerHTML)
+        markupChanged: markupChanged
       });
+      return true;
     }
 
     function finalizeEdits() {
-      els.forEach(function (el) { finalizeEdit(el); });
+      var changed = false;
+      els.forEach(function (el) {
+        if (finalizeEdit(el)) changed = true;
+      });
       refreshChrome();
+      return changed;
     }
 
     var onEditInput = debounce(function (el) {
-      finalizeEdit(el);
+      if (finalizeEdit(el)) { invalidateSubmissionId(); saveDraftSoon(); }
       refreshChrome();
+      if (state.sheetOpen) renderSheet();
     }, 420);
 
     /* ---------------- 选区批注 ---------------- */
@@ -1190,8 +1209,57 @@
       return attr || null;
     }
 
+    /** 无版本号产物的正文确定性指纹（挂载前采样，排除批注宿主与脚本/样式文本）。 */
+    function bodyContentHash() {
+      var parts = [];
+      if (document.body) {
+        var walker = document.createTreeWalker(
+          document.body,
+          NodeFilter.SHOW_TEXT,
+          {
+            acceptNode: function (node) {
+              var parent = node.parentElement;
+              if (!parent) return NodeFilter.FILTER_REJECT;
+              if (parent.closest && parent.closest('#' + HOST_ID)) return NodeFilter.FILTER_REJECT;
+              var tag = parent.tagName;
+              if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') {
+                return NodeFilter.FILTER_REJECT;
+              }
+              return NodeFilter.FILTER_ACCEPT;
+            }
+          }
+        );
+        var node;
+        while ((node = walker.nextNode())) {
+          if (node.data) parts.push(node.data);
+        }
+      }
+      var normalized = oneLine(parts.join(' '));
+      var h1 = 2166136261 >>> 0;
+      var h2 = 5381 >>> 0;
+      for (var i = 0; i < normalized.length; i += 1) {
+        var ch = normalized.charCodeAt(i);
+        h1 ^= ch;
+        h1 = Math.imul(h1, 16777619) >>> 0;
+        h2 = (Math.imul(h2, 33) ^ ch) >>> 0;
+      }
+      return 'fnv1a-' + ('00000000' + h1.toString(16)).slice(-8) + ('00000000' + h2.toString(16)).slice(-8);
+    }
+
     function uid(prefix) {
       return prefix + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    }
+
+    function invalidateSubmissionId() {
+      state.submissionId = '';
+    }
+
+    function ensureSubmissionId() {
+      if (!state.submissionId) {
+        state.subSeq += 1;
+        state.submissionId = uid('sub') + '-' + state.subSeq;
+      }
+      return state.submissionId;
     }
 
     function resolveSelector(selector) {
@@ -1345,6 +1413,7 @@
       annotation.id = 'a' + state.seq;
       annotation.createdAt = new Date().toISOString();
       state.annotations.push(annotation);
+      invalidateSubmissionId();
       refreshChrome();
       if (state.sheetOpen) renderSheet();
       saveDraftSoon();
@@ -1569,8 +1638,9 @@
     document.addEventListener('focusout', function (event) {
       var el = event.target.closest && event.target.closest('[data-ra-editable]');
       if (!el) return;
-      finalizeEdit(el);
+      if (finalizeEdit(el)) { invalidateSubmissionId(); saveDraftSoon(); }
       refreshChrome();
+      if (state.sheetOpen) renderSheet();
     }, true);
 
     state.editingEnabled = function () { return state.mode === 'edit' && els.length > 0; };
@@ -1640,6 +1710,7 @@
       state.edits.clear();
       snap.edits.forEach(function (pair) { state.edits.set(pair[0], pair[1]); });
       snap.domTexts.forEach(function (pair) { if (pair[0].isConnected) pair[0].textContent = pair[1]; });
+      invalidateSubmissionId();
       refreshChrome();
       if (state.sheetOpen) renderSheet();
       saveDraftSoon();
@@ -1648,6 +1719,7 @@
     function runUndoableMutation(message, mutateFn) {
       var snap = snapshotMutations();
       mutateFn();
+      invalidateSubmissionId();
       refreshChrome();
       renderSheet();
       saveDraftSoon();
@@ -1728,7 +1800,8 @@
 
     window.addEventListener('pagehide', function () {
       clearPendingUndo();
-      writeDraftNow();
+      if (state.mode === 'edit' && finalizeEdits()) draftDirty = true;
+      writeDraftNow({ keepalive: true });
     });
 
     /* ---------------- payload ---------------- */
@@ -1865,6 +1938,7 @@
     document.addEventListener('visibilitychange', checkLocalHostHealth);
 
     function submit() {
+      if (state.mode === 'edit' && finalizeEdits()) invalidateSubmissionId();
       var payload = buildPayload();
       if (!payload.stats.total) { toast('还没有批注'); return; }
 
@@ -1877,9 +1951,10 @@
       button.disabled = true;
       button.textContent = '提交中…';
 
-      state.bridge.write(payload).then(function (receipt) {
+      var submissionId = ensureSubmissionId();
+      state.bridge.write(payload, { submissionId: submissionId }).then(function (receipt) {
         var wrote = !(receipt && receipt.ok === false);
-        return state.bridge.wake({ unit: 'artifact-annotations', text: wakeText(payload) })
+        return state.bridge.wake({ unit: 'artifact-annotations', text: wakeText(payload), submissionId: submissionId })
           .then(function (woken) {
             var explicitMiss = !!(woken && (woken.ok === false || woken.woke === false));
             if (!wrote) { toast('宿主没有接受这次写入', 'err'); return; }
@@ -1907,7 +1982,7 @@
     var draftTimer = null;
     var draftDirty = false;
 
-    function writeDraftNow() {
+    function writeDraftNow(opts) {
       clearTimeout(draftTimer);
       draftTimer = null;
       if (!draftDirty) return;
@@ -1915,11 +1990,14 @@
       if (!state.bridge || !state.bridge.draft) return;
       if (state.capabilities.indexOf('draft') < 0) return;
       try {
+        var draftOpts = opts && opts.keepalive ? { keepalive: true } : undefined;
+        var draftPayload = buildPayload();
+        draftPayload.base.content_hash = state.contentHash;
         state.bridge.draft({
           contract: 'artifact-annotations-draft/1',
           saved_at: new Date().toISOString(),
-          payload: buildPayload()
-        }).catch(function () { /* 草稿失败不该打扰人 */ });
+          payload: draftPayload
+        }, draftOpts).catch(function () { /* 草稿失败不该打扰人 */ });
       } catch (e) { /* ignore */ }
     }
 
@@ -1996,6 +2074,7 @@
       });
 
       if (stale || (payload.base && payload.base.draft_stale === true)) state.draftStale = true;
+      invalidateSubmissionId();
       refreshChrome();
       if (state.sheetOpen) renderSheet();
       if (restored || lost) {
@@ -2052,8 +2131,14 @@
           bridge.draftRead().then(function (saved) {
             var draft = saved && saved.draft;
             if (!draft || !draft.payload) return;
-            var sameVersion = (draft.payload.base || {}).version === state.baseVersion;
-            if (sameVersion) { restoreDraft(draft, false); return; }
+            var draftBase = draft.payload.base || {};
+            var draftVersion = draftBase.version === undefined ? null : draftBase.version;
+            var hasExplicitVersion = draftVersion !== null || state.baseVersion !== null;
+            var draftContentHash = typeof draftBase.content_hash === 'string' ? draftBase.content_hash : '';
+            var matchesCurrent = hasExplicitVersion
+              ? (draftVersion === state.baseVersion)
+              : (draftContentHash !== '' && draftContentHash === state.contentHash);
+            if (matchesCurrent) { restoreDraft(draft, false); return; }
             var count = draftCount(draft);
             if (!count) return;
             showNotice('有 ' + count + ' 条未提交批注基于旧版产物', [
@@ -2068,6 +2153,7 @@
     /* ---------------- 启动 ---------------- */
 
     state.baseVersion = artifactVersion();
+    state.contentHash = bodyContentHash();
     state.bundleId = uid('b');
     refreshChrome();
     connect();

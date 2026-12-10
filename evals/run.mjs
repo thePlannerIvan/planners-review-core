@@ -450,7 +450,9 @@ try {
     ok('surface 没声明能力 → capabilities 为空（不广告它没要的东西）');
   } else bad(`capabilities 不对：${JSON.stringify(caps)}`);
 
-  const deniedUp = await fetch(`${base}/__review/upload?rel=shots/denied.png`, { method: 'POST', body: Buffer.from([9, 9, 9]) });
+  const deniedUp = await fetch(`${base}/__review/upload?rel=shots/denied.png`, {
+    method: 'POST', headers: { 'X-Review-Bridge': '1' }, body: Buffer.from([9, 9, 9]),
+  });
   if (deniedUp.status === 403 && !existsSync(join(reviewDir, 'shots', 'denied.png'))) {
     ok('未声明 asset-upload → POST upload 403 拒绝且不落盘');
   } else bad(`未声明能力的 upload 没拦住：${deniedUp.status}`);
@@ -462,7 +464,7 @@ try {
   if (token1 !== token2) ok('版本令牌随目录内容变化（页面靠它发现新版本）');
   else bad('版本令牌没随目录变化');
 
-  await fetch(`${base}/__review/shutdown`);
+  await fetch(`${base}/__review/shutdown`, { method: 'POST' });
   const exited = await new Promise((r) => { child.on('exit', () => r(true)); setTimeout(() => r(false), 5000); });
   if (exited) ok('POST shutdown → 服务退出');
   else bad('shutdown 没让服务退出');
@@ -519,12 +521,16 @@ console.log('\n第二个形状的面');
       ok('声明了宿主做不到的能力 → 交集里没有它（不广告做不到的事）');
     } else bad(`capabilities 交集不对：${JSON.stringify(caps2)}`);
 
-    const up2 = await (await fetch(`${base2}/__review/upload?rel=shots/new.png`, { method: 'POST', body: Buffer.from([9, 9, 9]) })).json();
+    const up2 = await (await fetch(`${base2}/__review/upload?rel=shots/new.png`, {
+      method: 'POST', headers: { 'X-Review-Bridge': '1' }, body: Buffer.from([9, 9, 9]),
+    })).json();
     const uploaded2 = join(otherDir, 'shots', 'new.png');
     if (up2.ok && existsSync(uploaded2) && readFileSync(uploaded2).length === 3) ok('声明了 asset-upload → POST upload 字节落盘');
     else bad(`声明能力后上传不对：${JSON.stringify(up2)}`);
 
-    const escapeUp2 = await fetch(`${base2}/__review/upload?rel=${encodeURIComponent('../../../escaped.png')}`, { method: 'POST', body: Buffer.from([1]) });
+    const escapeUp2 = await fetch(`${base2}/__review/upload?rel=${encodeURIComponent('../../../escaped.png')}`, {
+      method: 'POST', headers: { 'X-Review-Bridge': '1' }, body: Buffer.from([1]),
+    });
     if (escapeUp2.status === 403 && !existsSync(join(sandbox, 'escaped.png'))) ok('上传越界 → 403 且没写出去');
     else bad(`上传越界没拦住：${escapeUp2.status}`);
 
@@ -545,7 +551,7 @@ console.log('\n第二个形状的面');
     if (tokenAfterWatched !== tokenBefore) ok('动 watch 声明的文件 → 令牌变（戳会发出）');
     else bad('watch 声明的文件变了却没发戳');
 
-    await fetch(`${base2}/__review/shutdown`);
+    await fetch(`${base2}/__review/shutdown`, { method: 'POST' });
   } finally { try { other.proc.kill(); } catch { /* 已退出 */ } }
 }
 
@@ -618,7 +624,7 @@ console.log('\n产物批注层');
       ok('GET draft → 读回刚写的草稿（刷新 / 切标签后恢复未提交批注靠它）');
     } else bad(`草稿读回不一致：${JSON.stringify(after)}`);
 
-    await fetch(`${base3}/__review/shutdown`);
+    await fetch(`${base3}/__review/shutdown`, { method: 'POST' });
   } finally { try { art.proc.kill(); } catch { /* 已退出 */ } }
 }
 

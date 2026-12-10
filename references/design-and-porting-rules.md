@@ -26,11 +26,11 @@
 - `feedback` 与 `draft` 严格分离为两个文件：`feedback` 存储用户确认提交的正式决定（Skill 按轮次收件），`draft` 仅用于刷新恢复未提交编辑，Skill 不得将草稿视作正式收件。
 - 严格区分两套路径基准：页面内资产引用与 `entry` 相对 `dir`；`review-surface.json` 中的 `feedback`、`draft`、`watch` 均相对 `review-surface.json` 所在目录解析。
 
-### 3. 页面渲染与不透明 `iframe` 健壮性
+### 3. 页面渲染与沙箱 `iframe` 健壮性
 
 - **先渲染，再握手**：页面加载后优先使用内联或既有数据完整渲染主体内容，再发起 `ReviewBridge.connect()`；任何 `await` 或早返回不得阻断初始渲染。
 - **握手超时降级**：通信桥握手设置明确上限（如 1.5 秒）；超时或无桥时降级为只读浏览并在页面显式提示，保持主体内容可读。
-- **安全访问存储**：在 `sandbox="allow-scripts"` 的不透明 `iframe` 中访问 `localStorage` / `sessionStorage` 会直接抛出 `SecurityError` 导致脚本中断。所有存储读写必须包裹在 `try / catch` 中，不得置于顶层同步语句。
+- **安全访问存储**：即使 DSH 侧栏宿主自 `0.2.5` 起使用 `sandbox="allow-scripts allow-same-origin"`，页面仍应避免依赖 `localStorage` / `sessionStorage`（优先走 `draft` 通道避免跨对话状态串扰，且在严格沙箱或不透明 `iframe` 中直接访问会抛 `SecurityError`）；凡涉及存储读写一律包裹在 `try / catch` 中，不得置于顶层同步语句。
 - **永久可见的刷新入口**：页面在页脚或角落提供常驻可见的重载入口，不将其藏在数据变更告警条中（确保仅页面脚本更新、数据未变时也能刷新）。
 
 ### 4. 数据诚实性、唤醒幂等与交互粒度

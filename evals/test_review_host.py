@@ -297,6 +297,51 @@ class NodeLookup(TempProjects):
         except ValueError as error:
             self.assertIn('node', str(error))
 
+    def test_node_binary_prefers_newest_managed_version(self):
+        fake_home = self.base / 'fake-home'
+        versions = ['v16.20.2', 'v18.19.0', 'v20.9.0', 'v20.18.1', 'v22.4.0', 'v22.14.0']
+        for ver in versions:
+            node_bin = fake_home / '.nvm' / 'versions' / 'node' / ver / 'bin' / 'node'
+            node_bin.parent.mkdir(parents=True, exist_ok=True)
+            node_bin.write_text('#!/bin/sh\n', encoding='utf-8')
+
+        system_paths = {Path('/opt/homebrew/bin/node'), Path('/usr/local/bin/node'), Path('/usr/bin/node')}
+        real_exists = Path.exists
+
+        def patched_exists(path_obj):
+            if path_obj in system_paths:
+                return False
+            return real_exists(path_obj)
+
+        with mock.patch.dict(os.environ, {'PATH': ''}, clear=False), \
+             mock.patch.object(Path, 'home', return_value=fake_home), \
+             mock.patch.object(Path, 'exists', patched_exists):
+            os.environ.pop('REVIEW_CORE_NODE', None)
+            picked = review_host.node_binary()
+            self.assertEqual(
+                picked,
+                str(fake_home / '.nvm' / 'versions' / 'node' / 'v22.14.0' / 'bin' / 'node'),
+                f'expected newest nvm Node v22.14.0, got {picked}',
+            )
+
+        # Also verify fnm layout (~/.fnm/node-versions/<ver>/installation/bin/node)
+        fnm_home = self.base / 'fnm-home'
+        for ver in ['v20.10.0', 'v22.3.0', 'v22.15.0']:
+            node_bin = fnm_home / '.fnm' / 'node-versions' / ver / 'installation' / 'bin' / 'node'
+            node_bin.parent.mkdir(parents=True, exist_ok=True)
+            node_bin.write_text('#!/bin/sh\n', encoding='utf-8')
+
+        with mock.patch.dict(os.environ, {'PATH': ''}, clear=False), \
+             mock.patch.object(Path, 'home', return_value=fnm_home), \
+             mock.patch.object(Path, 'exists', patched_exists):
+            os.environ.pop('REVIEW_CORE_NODE', None)
+            picked_fnm = review_host.node_binary()
+            self.assertEqual(
+                picked_fnm,
+                str(fnm_home / '.fnm' / 'node-versions' / 'v22.15.0' / 'installation' / 'bin' / 'node'),
+                f'expected newest fnm Node v22.15.0, got {picked_fnm}',
+            )
+
 
 @unittest.skipUnless(have_node(), 'needs node (the host and the validator are serve-review.mjs / validate-surface.mjs)')
 class WaiterWakeup(TempProjects):

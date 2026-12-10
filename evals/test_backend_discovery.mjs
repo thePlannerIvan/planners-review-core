@@ -316,10 +316,35 @@ process.stdout.write(JSON.stringify({ ok: true, bytes: Buffer.byteLength(input) 
     assert.equal((await runBrowserCommand(surface, { route: 'claim', op: 'open' })).code, 'command_operation');
     assert.equal((await runBrowserCommand(surface, { route: 'open', executable: '/bin/sh' })).code, 'command_override');
     assert.equal((await runBrowserCommand(surface, { route: 'open', body: { root: '/etc' } })).code, 'command_override');
+    // Deep nested objects & arrays must also reject non-human author and OVERRIDES keys before spawn.
+    assert.equal((await runBrowserCommand(surface, { route: 'open', body: { nested: { author: 'model' } } })).code, 'browser_author');
+    assert.equal((await runBrowserCommand(surface, { route: 'open', body: { items: [{ meta: { author: 'assistant' } }] } })).code, 'browser_author');
+    assert.equal((await runBrowserCommand(surface, { route: 'open', edits: [[{ author: null }]] })).code, 'browser_author');
+    assert.equal((await runBrowserCommand(surface, { route: 'open', extra: { deep: { author: '' } } })).code, 'browser_author');
+    for (const key of ['root', 'project_root', 'projectRoot', 'executable', 'script', 'processor', 'python', 'argv', 'cwd', 'command_backend']) {
+      assert.equal(
+        (await runBrowserCommand(surface, { route: 'open', body: { items: [{ deep: { [key]: 'evil' } }] } })).code,
+        'command_override',
+        `nested override key "${key}" must be rejected`,
+      );
+    }
+    // Cyclic structures must not infinite-loop or overflow stack.
+    const cyclicClean = { route: 'open', body: {} };
+    cyclicClean.body.self = cyclicClean;
+    assert.equal((await runBrowserCommand(surface, cyclicClean)).code, 'command_shape');
+    const cyclicSpoof = { route: 'open', body: { nested: { author: 'model' } } };
+    cyclicSpoof.body.self = cyclicSpoof;
+    assert.equal((await runBrowserCommand(surface, cyclicSpoof)).code, 'browser_author');
+    // Excessive nesting depth must fail closed (cannot hide violations past depth guard).
+    let deepLeaf = { author: 'model' };
+    for (let i = 0; i < 80; i += 1) deepLeaf = { wrap: deepLeaf };
+    assert.equal((await runBrowserCommand(surface, { route: 'open', body: deepLeaf })).ok, false);
     assert.equal((await runBrowserCommand(surface, { route: 'open', body: { pad: 'x'.repeat(600) } })).code, 'command_input_limit');
     assert.equal(existsSync(callLog), false, 'blocked calls must never spawn backend');
 
-    const okRes = await runBrowserCommand(surface, { route: 'open', author: 'human', body: { pad: 'ok' } });
+    // Valid nested author:'human' and shared non-cyclic DAG object remain allowed.
+    const shared = { author: 'human', text: 'ok' };
+    const okRes = await runBrowserCommand(surface, { route: 'open', author: 'human', body: { pad: 'ok', a: shared, b: [shared] } });
     assert.equal(okRes.ok, true);
   });
 });

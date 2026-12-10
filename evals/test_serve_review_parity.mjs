@@ -99,7 +99,7 @@ test('serve-review enforces runtime realpath containment on write, draft, and up
   assert.equal(draftReadRes.status, 403);
 
   const upParentEscape = await fetch(`${base}/__review/upload?rel=uploads/escape/new.png`, {
-    method: 'POST', body: Buffer.from([1, 2, 3]),
+    method: 'POST', headers: { 'X-Review-Bridge': '1' }, body: Buffer.from([1, 2, 3]),
   });
   assert.equal(upParentEscape.status, 403);
   assert.equal(existsSync(join(f.outsideDir, 'new.png')), false);
@@ -107,10 +107,46 @@ test('serve-review enforces runtime realpath containment on write, draft, and up
   // Dangling symlink file target for upload
   symlinkSync(join(f.outsideDir, 'dangling-target.png'), join(f.reviewDir, 'uploads', 'dangling.png'));
   const upDangling = await fetch(`${base}/__review/upload?rel=uploads/dangling.png`, {
-    method: 'POST', body: Buffer.from([1, 2, 3]),
+    method: 'POST', headers: { 'X-Review-Bridge': '1' }, body: Buffer.from([1, 2, 3]),
   });
   assert.equal(upDangling.status, 403);
   assert.equal(existsSync(join(f.outsideDir, 'dangling-target.png')), false);
+
+  // Dangling directory symlink ancestor for upload (points to nonexistent outside subdir)
+  symlinkSync(join(f.outsideDir, 'future-outside-dir'), join(f.reviewDir, 'uploads', 'dangling-dir'));
+  const upDanglingDir = await fetch(`${base}/__review/upload?rel=uploads/dangling-dir/deep/escape.png`, {
+    method: 'POST', headers: { 'X-Review-Bridge': '1' }, body: Buffer.from([1, 2, 3]),
+  });
+  assert.equal(upDanglingDir.status, 403);
+  assert.equal(existsSync(join(f.outsideDir, 'future-outside-dir')), false);
+});
+
+test('serve-review rejects dangling directory symlink ancestors on write and draft endpoints', async (t) => {
+  const f = makeHostFixture(t, {
+    feedback: 'sub/dangling-fb/nested/feedback.json',
+    draft: 'sub/dangling-dr/nested/draft.json',
+  });
+  const { base } = await startHost(t, f.surfacePath);
+  mkdirSync(join(f.reviewDir, 'sub'), { recursive: true });
+  symlinkSync(join(f.outsideDir, 'future-fb'), join(f.reviewDir, 'sub', 'dangling-fb'));
+  symlinkSync(join(f.outsideDir, 'future-dr'), join(f.reviewDir, 'sub', 'dangling-dr'));
+
+  const writeRes = await fetch(`${base}/__review/write`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ note: 'dangling-dir-escape' }),
+  });
+  assert.equal(writeRes.status, 403);
+  assert.equal(existsSync(join(f.outsideDir, 'future-fb')), false);
+
+  const draftRes = await fetch(`${base}/__review/draft`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ note: 'dangling-dir-escape-draft' }),
+  });
+  assert.equal(draftRes.status, 403);
+  assert.equal(existsSync(join(f.outsideDir, 'future-dr')), false);
+
+  const draftReadRes = await fetch(`${base}/__review/draft`);
+  assert.equal(draftReadRes.status, 403);
 });
 
 test('serve-review rejects draft === feedback at runtime via symlinked directory alias', async (t) => {
@@ -140,7 +176,7 @@ test('serve-review enforces asset-upload capability and 16 MiB streaming cap, an
   const noCap = makeHostFixture(t, { capabilities: ['draft'] });
   const h1 = await startHost(t, noCap.surfacePath);
   const blockedUp = await fetch(`${h1.base}/__review/upload?rel=shots/no.png`, {
-    method: 'POST', body: Buffer.from([1, 2, 3]),
+    method: 'POST', headers: { 'X-Review-Bridge': '1' }, body: Buffer.from([1, 2, 3]),
   });
   assert.equal(blockedUp.status, 403);
   assert.equal(existsSync(join(noCap.reviewDir, 'shots', 'no.png')), false);
@@ -150,7 +186,9 @@ test('serve-review enforces asset-upload capability and 16 MiB streaming cap, an
   const h2 = await startHost(t, withCap.surfacePath);
 
   const okPayload = Buffer.alloc(1024 * 1024, 0x41);
-  const okUp = await fetch(`${h2.base}/__review/upload?rel=shots/ok.bin`, { method: 'POST', body: okPayload });
+  const okUp = await fetch(`${h2.base}/__review/upload?rel=shots/ok.bin`, {
+    method: 'POST', headers: { 'X-Review-Bridge': '1' }, body: okPayload,
+  });
   assert.equal(okUp.status, 200);
   const okJson = await okUp.json();
   assert.equal(okJson.ok, true);
@@ -159,7 +197,9 @@ test('serve-review enforces asset-upload capability and 16 MiB streaming cap, an
 
   // >16 MiB with Content-Length
   const tooBig = Buffer.alloc(16 * 1024 * 1024 + 1, 0x42);
-  const bigRes = await fetch(`${h2.base}/__review/upload?rel=shots/too-big.bin`, { method: 'POST', body: tooBig });
+  const bigRes = await fetch(`${h2.base}/__review/upload?rel=shots/too-big.bin`, {
+    method: 'POST', headers: { 'X-Review-Bridge': '1' }, body: tooBig,
+  });
   assert.equal(bigRes.status, 413);
   assert.equal(existsSync(join(withCap.reviewDir, 'shots', 'too-big.bin')), false);
 
@@ -171,7 +211,7 @@ test('serve-review enforces asset-upload capability and 16 MiB streaming cap, an
     },
   });
   const streamRes = await fetch(`${h2.base}/__review/upload?rel=shots/too-big-stream.bin`, {
-    method: 'POST', body: chunkStream, duplex: 'half',
+    method: 'POST', headers: { 'X-Review-Bridge': '1' }, body: chunkStream, duplex: 'half',
   });
   assert.equal(streamRes.status, 413);
   assert.equal(existsSync(join(withCap.reviewDir, 'shots', 'too-big-stream.bin')), false);

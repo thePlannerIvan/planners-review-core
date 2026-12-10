@@ -46,7 +46,8 @@ test('local host refuses browser model, unknown operations and execution overrid
   const f = await commandFixture(t);
   const origin = await startCommandHost(t, f);
   const invalid = [null, [], { op: 'resolve' }, { op: 'commit_working' }, { op: 'add_page' }, { op: 'delete_page' }, { op: 'save', author: 'model' },
-    { op: 'save', root: '/tmp/another' }, { op: 'state', executable: '/bin/sh' }, { op: 'state', command_backend: '/tmp/evil.py' }];
+    { op: 'save', root: '/tmp/another' }, { op: 'state', executable: '/bin/sh' }, { op: 'state', command_backend: '/tmp/evil.py' },
+    { op: 'save', edits: [{ meta: { author: 'model' } }] }, { op: 'save', body: { nested: [{ cwd: '/tmp' }] } }];
   for (const payload of invalid) assert.equal((await (await post(origin, payload)).json()).ok, false);
   assert.equal((await f.calls()).length, 0);
   // Disallowed op not in model_only_routes is rejected by the backend manifest entry itself.

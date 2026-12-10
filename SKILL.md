@@ -64,5 +64,6 @@ description: 跨 Skill 人工审阅底座与独立 HTML 网页批注入口。用
 ## 模块维护（仅修改本 Skill 时）
 
 - 模块职责、安全包含性边界与变更影响矩阵见 [references/architecture.md](references/architecture.md)。
+- 改动 `scripts/lib/review-seam-core.mjs` 后须字节一致同步至 `dsh-review-dock/lib/seam-core.js`（由双仓 SHA-256 零漂移守卫校验）。
 - 改动 `assets/workbench-tokens.css` 后运行 `node "<R>/scripts/sync-annotate-tokens.mjs" --sync` 同步进 `annotate.js` Shadow DOM（发布前用 `--check` 确认零漂移）。
 - 修改本模块源码、契约或脚本后，在本 Skill 目录运行双轨回归：`npm test && npm run test:python`。

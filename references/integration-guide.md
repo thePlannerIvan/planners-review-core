@@ -31,11 +31,11 @@
 4. **通过通信桥收发数据与事件**：
    ```js
    const review = await ReviewBridge.connect();
-   await review.write(payload);                    // 正式提交（决定）
-   await review.draft(payload);                    // 草稿（刷新可恢复，不视作提交）
+   await review.write(payload, { submissionId });  // 正式提交（可选外层信封 submissionId 供宿主去重，绝不写进反馈文件）
+   await review.draft(payload);                    // 草稿（刷新可恢复，不视作提交；卸载冲刷可传 { keepalive: true }）
    const saved = await review.draftRead();         // 读回草稿
    await review.command({ op: 'save', ... });      // 可选受限命令通道（需声明 capabilities: ["command"]）
-   await review.wake({ unit: 'page-03' });         // 唤醒当前对话（默认替换 wake.text 的 {unit}；需动态摘要时可传 text 覆盖）
+   await review.wake({ unit: 'page-03', submissionId }); // 唤醒当前对话（可传 text 覆盖模板，可选 submissionId 与 write 配对）
    const url = await review.asset('shots/p03.png', { v: 'v2' });
    const txt = await review.readText('state.json');
    review.on('baseline', () => { ... });           // 粘性事件：监听基准建立完成（晚订阅也会补发）
@@ -50,11 +50,11 @@
 
 ### 多个审阅面与多对话隔离（宿主语义）
 
-接入方只需保持 `id` 稳定，且同一 Skill 的不同审阅面各使用独立 `id`：
+宿主按规范后的 `review-surface.json` 文件绝对路径作为标签主键；`id`（`<skill>/<面>`）仅作逻辑面型标识用于展示与诊断：
 
 | 规则 | 含义 |
 |---|---|
-| 一份审阅面一个标签 | 同一 `id` 再次调用 `review_open` 仅递增 `revision` 并重载该帧；不同 `id` 各占独立标签 |
+| 一份规范路径的审阅面一个标签 | 同一 `review-surface.json` 路径再次调用 `review_open` 仅递增 `revision` 并重载该帧；不同路径即使 `id` 相同也各自占独立标签、互不顶掉 |
 | 审阅面归属发起对话 | 其他对话不可见；提交与唤醒仅回流原对话 |
 | 人关闭的标签不自动弹回 | 只有再次调用 `review_open` 递增 `revision` 才会重新打开 |
 | 缺少对话身份不直接拒绝 | 进入 10 秒待认领队列，由当前屏幕对话侧栏认领，过期丢弃 |

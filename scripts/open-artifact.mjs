@@ -16,13 +16,9 @@
  * 而其中 `dir` / `entry` / `feedback` 的相对基准错了不会报错，只会得到一个
  * "打开成功但永远不落盘"的面。
  */
-import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, extname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
-
-const HERE = dirname(fileURLToPath(import.meta.url))
-const VALIDATOR = join(HERE, 'validate-surface.mjs')
+import { validateSurfaceFile } from './validate-surface.mjs'
 
 function parseArgs(argv) {
   const out = {}
@@ -81,7 +77,7 @@ const feedback = typeof args.feedback === 'string' ? args.feedback : 'annotation
 const draft = args['no-draft'] ? null : (typeof args.draft === 'string' ? args.draft : 'annotations-draft.json')
 const outPath = typeof args.out === 'string' ? resolve(args.out) : join(entryDir, 'review-surface.json')
 if (existsSync(outPath) && args.force !== true) {
-  die(`已经有一份 surface：${outPath}\n确认要覆盖就加 --force（注意：换 id 会顶掉正在审的那个标签）。`)
+  die(`已经有一份 surface：${outPath}\n确认要覆盖就加 --force（覆盖同一路径的 review-surface.json 后再次打开会刷新对应标签）。`)
 }
 
 const doc = {
@@ -102,11 +98,9 @@ const doc = {
 }
 writeFileSync(outPath, `${JSON.stringify(doc, null, 2)}\n`, 'utf8')
 
-const check = spawnSync(process.execPath, [VALIDATOR, outPath], { encoding: 'utf8' })
-let parsed = null
-try { parsed = JSON.parse(check.stdout) } catch { /* 校验器没吐 JSON 就是它自己坏了 */ }
-if (check.status !== 0 || parsed === null) {
-  const detail = check.stdout.trim() || check.stderr.trim() || `退出码 ${check.status}`
+const parsed = validateSurfaceFile(outPath)
+if (!parsed.valid) {
+  const detail = JSON.stringify(parsed, null, 2)
   die(`surface 写好了但校验没过：${outPath}\n${detail}`, 1)
 }
 

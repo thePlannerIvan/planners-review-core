@@ -72,10 +72,15 @@ scans on every request (`invalidateBackendManifestCache()` clears the cache).
 
 When a backend manifest sets `"worker_stdio": true`, `runBrowserCommand` spawns
 one lazy long-lived stdio NDJSON worker per `(backendId, canonical projectRoot,
-browser)` instead of cold-starting a process per request:
+browser, expanded worker args)` instead of cold-starting a process per request.
+Manifest `args` are forwarded identically to one-shot mode (expanding `{root}`,
+`{project_root}`, `{dir}`, `{surface}`, `{surface_file}`, `{surface_base}`, and
+`{host}`, prepending `--root <canonical surface.project_root>` when omitted, and
+filtering out conflicting `--command-json` before appending `--worker-stdio` and
+optional `--browser`):
 
 ```text
-<backend runner> <manifest.entry> --root <canonical surface.project_root> --worker-stdio [--browser]
+<backend runner> <manifest.entry> [--root <canonical surface.project_root>] [...expanded args] --worker-stdio [--browser]
 ```
 
 Each request is sent as a JSON line `{ "id": "...", "env": { ... }, "payload": { ... } }`
@@ -83,10 +88,30 @@ on stdin (carrying `PLANNERS_PROJECT_ROOT`, `PLANNERS_SURFACE_DIR`,
 `PLANNERS_SURFACE_FILE`, `PLANNERS_SURFACE_BASE`, and `PLANNERS_REVIEW_HOST`),
 and the worker replies with `{ "id": "...", "receipt": { ... } }` on stdout.
 Idle workers exit gracefully via stdin EOF after 10 minutes by default
-(`PLANNERS_REVIEW_WORKER_IDLE_MS`), auto-respawn and retry once if a reused
-worker crashes unexpectedly, and are explicitly drained on host exit via
+(`PLANNERS_REVIEW_WORKER_IDLE_MS`) and are explicitly drained on host exit via
 `shutdownWorkers()`. Backends without `worker_stdio: true` retain the one-shot
 `--command-json` fallback.
+
+**Worker framing, flow control, deep validation, and strict non-replay**:
+- **Pre-write respawn only — never replay after writing to `stdin`**: If a reused
+  worker is already dead, closed, or has an unwritable `stdin` *before* writing
+  the request line, transport silently cleans it up and spawns one fresh worker.
+  Once bytes have been written to `stdin`, any subsequent crash, pipe error,
+  malformed output, or timeout tears down the worker and returns a deterministic
+  failure receipt (`ok: false`) — transport **never** auto-replays an already-sent
+  command.
+- **Per-line 4 MiB framing & malformed-line halt**: Output limits are tracked per
+  NDJSON line (coalesced multi-line `data` chunks exceeding 4 MiB in aggregate
+  stay healthy as long as each individual line is ≤ 4 MiB). Any unparseable or
+  invalid protocol line immediately halts the chunk loop, fails pending requests,
+  and kills the worker.
+- **`stdin` backpressure**: Writes honor Node stream backpressure (`stdin.write()`
+  returning `false` pauses the write queue until `drain` or request timeout).
+- **Deep recursive security validation**: Before spawning or writing, transport
+  recursively walks the entire payload (objects and arrays up to depth 64 with
+  cycle tracking) to reject any `author !== "human"` and any host/path/executable
+  override key (`root`, `project_root`, `projectRoot`, `executable`, `script`,
+  `processor`, `python`, `argv`, `cwd`, `command_backend`).
 
 ## Browser Calls
 
@@ -131,21 +156,28 @@ Promise that discards conflict fields. Invalid HTTP requests and bridge failures
 still reject the call. A missing capability returns `command_not_enabled`.
 
 Use the same `operation_id` and identical payload when retrying an uncertain
-write. Transport never generates or rewrites that identity and never retries
-automatically. Requests are limited to 16 MiB by default (configurable via
-`max_input_bytes` in `review-backend.json`), processor output to 4 MiB, and
-processing to 20 seconds (below the bridge's 30-second deadline). On timeout,
-retry with the original operation ID: the backend may already have committed.
+write. Transport never generates or rewrites that identity and never replays a
+request once bytes have been written to a worker's `stdin` (a reused worker is
+only silently respawned if it was already dead/closed *before* writing).
+Requests are limited to 16 MiB by default (configurable via `max_input_bytes`
+in `review-backend.json`), processor output to 4 MiB (per NDJSON line in
+`worker_stdio` mode), and processing to 20 seconds (below the bridge's
+30-second deadline). On timeout or crash after write, retry with the original
+operation ID: the backend may already have committed.
 
 ## Host Integration
 
 Local host: run `scripts/serve-review.mjs <surface> --no-open`
 or its lifecycle CLI. The endpoint is `POST /__review/command` with the command
-itself as its JSON body. It accepts only the bound `127.0.0.1:<port>` Host and,
-when present, exactly that HTTP Origin. Null, empty and cross-origin Origin,
-cross-site fetch metadata, bad Host and non-JSON content types are refused.
-Missing Origin remains available to native clients; this is not model identity
-authentication.
+itself as its JSON body, protected by the same unified local-host CSRF guard as
+all other mutating endpoints (`/__review/write`, `POST /__review/draft`,
+`/__review/wake`, `/__review/upload`, `/__review/shutdown`). It accepts only the
+bound `127.0.0.1:<port>` Host, when present an exact `http://127.0.0.1:<port>`
+Origin, and when present `Sec-Fetch-Site` of `same-origin` or `none`. Null,
+empty, and cross-origin Origin, `cross-site` or cross-port `same-site` fetch
+metadata, bad Host, non-POST methods, and non-JSON content types are refused.
+Missing Origin remains available to native loopback clients; this is not model
+identity authentication.
 
 DSH: use a command-capable Review Dock plugin and the same current Core for
 its bridge and runner. For isolated testing, `reviewCoreDir` or

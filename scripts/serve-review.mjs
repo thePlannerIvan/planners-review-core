@@ -11,19 +11,33 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  appendFileSync, closeSync, createReadStream, existsSync, fsyncSync,
-  lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync,
-  renameSync, statSync, unlinkSync, writeFileSync,
+  appendFileSync, createReadStream, existsSync, mkdirSync,
+  readFileSync, realpathSync, statSync,
 } from 'node:fs';
+import { readdir, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { basename, dirname, extname, isAbsolute, join, normalize, resolve, sep } from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
+import { dirname, extname, isAbsolute, join, resolve, sep } from 'node:path';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { commandEnabled, runBrowserCommand, shutdownWorkers } from './lib/review-command.mjs';
-import { WAITER_STATE_NAME, readWaiterStatus } from './review-host.mjs';
+import {
+  MIME,
+  admitWriteSync as admitWrite,
+  atomicWriteSync as atomicWrite,
+  canReadSync as canRead,
+  canWriteSync as canWrite,
+  injectBlock,
+  inside,
+  landingOf as landingOfAsync,
+  landingOfSync as landingOf,
+  pathsCollideSync as pathsCollide,
+  readRawLimited,
+  statusForReason,
+} from './lib/review-seam-core.mjs';
+import { HOST_LOG_NAME, HOST_STATE_NAME, WAITER_STATE_NAME, WAKE_LOG_NAME, readWaiterStatus } from './review-host.mjs';
+import { validateSurfaceFile } from './validate-surface.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const VALIDATOR = join(HERE, 'validate-surface.mjs');
 const MAX_UPLOAD_BYTES = 16 * 1024 * 1024;
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
 
@@ -61,10 +75,10 @@ function appendDiag(event, detail) {
 const surfacePath = resolve(surfaceArg);
 if (!existsSync(surfacePath)) { console.error(`找不到 surface：${surfacePath}`); process.exit(2); }
 
-// 先校验：宿主不替坏 surface 兜底
-const verdict = spawnSync(process.execPath, [VALIDATOR, surfacePath], { encoding: 'utf8' });
-if (verdict.status !== 0) {
-  console.error(verdict.stdout || verdict.stderr);
+// 先校验（同进程直接调用，省去额外 Node 冷启）：宿主不替坏 surface 兜底
+const verdict = validateSurfaceFile(surfacePath);
+if (!verdict.valid) {
+  console.error(JSON.stringify(verdict, null, 2));
   console.error('surface 不合规，拒绝起服务。');
   process.exit(1);
 }
@@ -88,130 +102,58 @@ const FEEDBACK = doc.feedback ? resolve(surfaceDir, doc.feedback) : null;
 // 草稿：和 feedback 分开两个文件。feedback 是**决定**（人点了提交、模型要收件），
 // draft 是**还没提交的草稿**（页面拿它做「刷新不丢」，模型不当它是收件）。
 const DRAFT = doc.draft ? resolve(surfaceDir, doc.draft) : null;
-const WAKE_LOG = FEEDBACK ? join(dirname(FEEDBACK), 'wake-log.jsonl') : join(surfaceDir, 'wake-log.jsonl');
+const WAKE_LOG = FEEDBACK ? join(dirname(FEEDBACK), WAKE_LOG_NAME) : join(surfaceDir, WAKE_LOG_NAME);
 const WAITER_FILE = join(dirname(WAKE_LOG), WAITER_STATE_NAME);
+const SURFACE_DIR_REAL = realpathSync(surfaceDir);
+const HOST_STATE_FILE = join(surfaceDir, HOST_STATE_NAME);
+const HOST_LOG_FILE = join(surfaceDir, HOST_LOG_NAME);
+const BRIDGE_ASSET_PATH = join(HERE, '..', 'assets', 'review-bridge.js');
+const ANNOTATE_ASSET_PATH = join(HERE, '..', 'assets', 'annotate', 'annotate.js');
 const idleMs = Number(flag('--idle-hours', 4)) * 60 * 60 * 1000;
 
-const MIME = {
-  '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
-  '.json': 'application/json; charset=utf-8', '.jsonl': 'application/x-ndjson; charset=utf-8',
-  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif',
-  '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.woff': 'font/woff',
-  '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.wav': 'audio/wav', '.aac': 'audio/aac',
-  '.mp4': 'video/mp4', '.webm': 'video/webm',
-  // 剪接素材那一族：宿主原先没有这两个 → 会给 application/octet-stream，
-  // <video> 拿它就放不出来。真项目现在都是 .mp4，所以这是**潜伏**的一条，一起收。
-  '.mov': 'video/quicktime', '.m4v': 'video/x-m4v',
-  '.txt': 'text/plain; charset=utf-8', '.md': 'text/markdown; charset=utf-8', '.csv': 'text/csv; charset=utf-8'
-};
-
-const statusForReason = (reason) => (reason === 'missing' ? 404 : 403);
-
-function lexicalTarget(root, target) {
-  if (typeof target !== 'string' || target === '' || target.includes('\0')) return null;
-  const lexicalRoot = resolve(root);
-  const candidate = isAbsolute(target) ? resolve(target) : resolve(lexicalRoot, target);
-  if (candidate !== lexicalRoot && !candidate.startsWith(lexicalRoot + sep)) return null;
-  return { lexicalRoot, candidate };
-}
-
-function realLanding(file) {
-  const existing = lstatSync(file, { throwIfNoEntry: false });
-  if (existing) {
-    try { return realpathSync(file); } catch { return null; }
+const assetCache = new Map();
+function readCachedAsset(filePath, transform = null) {
+  const st = statSync(filePath);
+  const prev = assetCache.get(filePath);
+  if (prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size) {
+    return prev.value;
   }
-  let dir = dirname(file);
-  const tail = [basename(file)];
-  for (;;) {
-    try {
-      return join(realpathSync(dir), ...tail);
-    } catch {
-      const parent = dirname(dir);
-      if (parent === dir) return null;
-      tail.unshift(basename(dir));
-      dir = parent;
-    }
-  }
+  const value = transform ? transform(readFileSync(filePath, 'utf8')) : readFileSync(filePath);
+  assetCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, value });
+  return value;
 }
 
-function landingOf(root, target) {
-  const lexical = lexicalTarget(root, target);
-  if (lexical === null) return { ok: false, reason: 'escape' };
-  let realRoot;
-  try { realRoot = realpathSync(lexical.lexicalRoot); } catch { return { ok: false, reason: 'missing' }; }
-  const existing = lstatSync(lexical.candidate, { throwIfNoEntry: false });
-  const real = realLanding(lexical.candidate);
-  if (real === null) return { ok: false, reason: existing?.isSymbolicLink() ? 'symlink' : 'missing' };
-  if (real !== realRoot && !real.startsWith(realRoot + sep)) return { ok: false, reason: 'symlink' };
-  return { ok: true, target: real };
+const OWN_FILES = new Set();
+for (const candidate of [
+  FEEDBACK,
+  DRAFT,
+  WAKE_LOG,
+  WAITER_FILE,
+  HOST_STATE_FILE,
+  HOST_LOG_FILE,
+  join(surfaceDir, WAKE_LOG_NAME),
+  join(surfaceDir, WAITER_STATE_NAME),
+  LOG_PATH,
+]) {
+  if (!candidate) continue;
+  OWN_FILES.add(candidate);
+  const landed = landingOf(PROJECT_ROOT_LEXICAL, candidate);
+  if (landed.ok) OWN_FILES.add(landed.target);
 }
+const warnedWatchEscapes = new Set();
 
-function canWrite(root, target) {
-  const lexical = lexicalTarget(root, target);
-  if (lexical === null) return { ok: false, reason: 'escape' };
-  const existing = lstatSync(lexical.candidate, { throwIfNoEntry: false });
-  if (existing?.isSymbolicLink()) return { ok: false, reason: 'symlink' };
-  if (existing?.isDirectory()) return { ok: false, reason: 'escape' };
-  const landed = landingOf(root, target);
-  if (!landed.ok) return landed;
-  let realRoot;
-  try { realRoot = realpathSync(lexical.lexicalRoot); } catch { return { ok: false, reason: 'missing' }; }
-  if (landed.target === realRoot) return { ok: false, reason: 'escape' };
-  return landed;
-}
-
-function admitWrite(root, target, subject) {
-  const landed = canWrite(root, target);
-  if (landed.ok) return landed;
-  const why = landed.reason === 'symlink'
-    ? `${subject} 经过符号链接落在围栏之外`
-    : landed.reason === 'escape'
-      ? `${subject} 越出围栏`
-      : `${subject} 的落点不存在`;
-  return { ok: false, status: statusForReason(landed.reason), error: `${why}，拒绝写入` };
-}
-
-function atomicWrite(filePath, data) {
-  const directory = dirname(filePath);
-  mkdirSync(directory, { recursive: true });
-  const mode = existsSync(filePath) ? (statSync(filePath).mode & 0o777) : 0o644;
-  const temp = join(directory, `.${basename(filePath)}.${process.pid}.${randomUUID()}.tmp`);
-  const fd = openSync(temp, 'wx', mode);
-  try {
-    writeFileSync(fd, data);
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  try {
-    renameSync(temp, filePath);
-  } catch (error) {
-    try { unlinkSync(temp); } catch { /* ignore cleanup error */ }
-    throw error;
-  }
-}
-
-/** 把一段完整标签放进页面：三种写法都容忍，缺注入点就补到 </body> 前。 */
-function injectBlock(html, marker, block) {
-  const escaped = marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const srcElement = new RegExp('<script\\b[^>]*\\bsrc\\s*=\\s*["\']' + escaped + '["\'][^>]*>\\s*<\\/script>', 'i');
-  const inlineElement = new RegExp('<script\\b[^>]*>\\s*' + escaped + '\\s*<\\/script>', 'i');
-  if (srcElement.test(html)) return html.replace(srcElement, block);
-  if (inlineElement.test(html)) return html.replace(inlineElement, block);
-  if (html.includes(marker)) return html.replaceAll(marker, block);
-  const at = html.search(/<\/body\s*>/i);
-  return at >= 0 ? html.slice(0, at) + block + '\n' + html.slice(at) : html + '\n' + block;
+function isOwnStateArtifactName(name) {
+  if (name === WAITER_STATE_NAME || name === HOST_STATE_NAME || name === HOST_LOG_NAME || name === WAKE_LOG_NAME) return true;
+  if (name.startsWith(`.${WAITER_STATE_NAME}.`)) return true;
+  if (name.startsWith(`.${HOST_STATE_NAME}.`) && name.endsWith('.tmp')) return true;
+  return false;
 }
 
 function resolveInRoot(urlPath) {
   const clean = decodeURIComponent(urlPath.split('?')[0]);
-  const target = resolve(normalize(join(ROOT, clean)));
-  if (target !== ROOT && !target.startsWith(ROOT + sep)) return null;      // 路径穿越
-  if (!existsSync(target)) return null;
-  let real;
-  try { real = realpathSync(target); } catch { return null; }              // 符号链接
-  if (real !== ROOT && !real.startsWith(ROOT + sep)) return null;
-  return real;
+  if (!clean.startsWith('/')) return null;
+  const read = canRead(ROOT, clean.slice(1));
+  return read.ok ? read.real : null;
 }
 
 // watch（相对 surface 文件）：有声明就**只盯那几个文件**，与插件侧同义；没声明才按整棵树摘要。
@@ -223,71 +165,64 @@ const EFFECTIVE_CAPABILITIES = HOST_CAPABILITIES.filter((c) => DECLARED_CAPABILI
 
 const WATCH = (Array.isArray(doc.watch) ? doc.watch : []).map((rel) => resolve(surfaceDir, rel));
 
-function versionToken() {
+async function computeVersionToken() {
   const hash = createHash('sha256');
-  // 宿主自己写的文件（反馈、草稿、接入日志）不能算进"产物变了"：否则每次自动保存草稿
-  // 都会让页面收到一次"变了"，页面上就会弹"产物已更新" —— 自己踩自己的脚。
-  const ownFiles = new Set();
-  for (const candidate of [FEEDBACK, DRAFT, WAKE_LOG, WAITER_FILE]) {
-    if (!candidate) continue;
-    ownFiles.add(candidate);
-    const landed = landingOf(PROJECT_ROOT_LEXICAL, candidate);
-    if (landed.ok) ownFiles.add(landed.target);
-  }
   if (WATCH.length) {
     for (const abs of WATCH) {
-      try { const st = statSync(abs); hash.update(`${abs}:${st.size}:${st.mtimeMs}\n`); }
-      catch { hash.update(`${abs}:absent\n`); }
+      const landed = await landingOfAsync(ROOT_LEXICAL, abs);
+      if (!landed.ok || !inside(PROJECT_ROOT, landed.target)) {
+        if (!warnedWatchEscapes.has(abs)) {
+          warnedWatchEscapes.add(abs);
+          appendDiag('watch_escape', `${abs} (${landed.ok ? 'outside_project_root' : landed.reason})`);
+        }
+        hash.update(`${abs}:blocked\n`);
+        continue;
+      }
+      try {
+        const st = await stat(landed.target);
+        hash.update(`${landed.target}:${st.size}:${st.mtimeMs}\n`);
+      } catch {
+        hash.update(`${landed.target}:absent\n`);
+      }
     }
     return hash.digest('hex');
   }
-  const walk = (dir) => {
-    for (const name of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      const abs = join(dir, name.name);
-      if (name.isDirectory()) walk(abs);
-      else if (name.isFile()) {
-        if (ownFiles.has(abs)) continue;
-        if (name.name.startsWith(`.${WAITER_STATE_NAME}.`) && name.name.endsWith('.tmp')) continue;
-        const st = statSync(abs);
-        hash.update(`${abs.slice(ROOT.length)}:${st.size}:${st.mtimeMs}\n`);
+  const walk = async (dir) => {
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const abs = join(dir, entry.name);
+      if (OWN_FILES.has(abs)) continue;
+      if (entry.name.startsWith(`.${WAITER_STATE_NAME}.`)) continue;
+      if (entry.isDirectory()) {
+        await walk(abs);
+      } else if (entry.isFile()) {
+        if (isOwnStateArtifactName(entry.name) && dirname(abs) === SURFACE_DIR_REAL) continue;
+        try {
+          const st = await stat(abs);
+          hash.update(`${abs.slice(ROOT.length)}:${st.size}:${st.mtimeMs}\n`);
+        } catch { /* transient file disappeared during walk */ }
       }
     }
   };
-  walk(ROOT);
+  await walk(ROOT);
   return hash.digest('hex');
 }
 
-const readRawLimited = (req, limit) => new Promise((done, fail) => {
-  const declared = Number(req.headers['content-length'] ?? '');
-  if (Number.isFinite(declared) && declared > limit) {
-    req.resume();
-    done({ tooLarge: true, bytes: declared });
-    return;
+let versionScanInFlight = null;
+function versionToken() {
+  if (!versionScanInFlight) {
+    versionScanInFlight = computeVersionToken().finally(() => {
+      versionScanInFlight = null;
+    });
   }
-  const chunks = [];
-  let size = 0;
-  let settled = false;
-  req.on('data', (chunk) => {
-    size += chunk.length;
-    if (settled) {
-      if (size > limit * 4) req.destroy();
-      return;
-    }
-    if (size > limit) {
-      settled = true;
-      chunks.length = 0;
-      done({ tooLarge: true, bytes: size });
-      return;
-    }
-    chunks.push(chunk);
-  });
-  req.on('end', () => {
-    if (!settled) { settled = true; done({ tooLarge: false, bytes: Buffer.concat(chunks) }); }
-  });
-  req.on('error', (err) => {
-    if (!settled) { settled = true; fail(err); }
-  });
-});
+  return versionScanInFlight;
+}
 
 const readBody = async (req) => {
   const result = await readRawLimited(req, MAX_BODY_BYTES);
@@ -372,6 +307,73 @@ function streamFile(req, res, target, statusCode, headers, streamOpts = null) {
   });
 }
 
+const CORS_SAFELISTED_TYPES = new Set([
+  'text/plain',
+  'application/x-www-form-urlencoded',
+  'multipart/form-data',
+]);
+
+function baseContentType(raw) {
+  if (typeof raw !== 'string') return '';
+  return raw.split(';')[0].trim().toLowerCase();
+}
+
+/**
+ * Unified CSRF & non-simple request fence shared by all 6 mutating local-host routes:
+ * `/__review/write`, `/__review/draft` (POST), `/__review/wake`, `/__review/upload`,
+ * `/__review/command`, `/__review/shutdown`.
+ *
+ * Returns `true` when admitted; otherwise sends 405 / 403 / 415 and returns `false`.
+ */
+function guardLocalMutation(req, res, mode) {
+  if (req.method !== 'POST') {
+    json(res, 405, { ok: false, code: 'method_not_allowed', error: 'Mutating review endpoints require POST' });
+    return false;
+  }
+  const boundPort = server.address()?.port;
+  const expectedHost = `127.0.0.1:${boundPort}`;
+  const allowedOrigin = `http://${expectedHost}`;
+  if (req.headers.host !== expectedHost) {
+    json(res, 403, { ok: false, code: 'csrf_host', error: 'Invalid Host header for local review host' });
+    return false;
+  }
+  if (req.headers.origin !== undefined && req.headers.origin !== allowedOrigin) {
+    json(res, 403, { ok: false, code: 'csrf_origin', error: 'Cross-origin requests are not allowed' });
+    return false;
+  }
+  if (req.headers['sec-fetch-site'] !== undefined) {
+    const sfs = String(req.headers['sec-fetch-site']).trim().toLowerCase();
+    if (sfs !== 'same-origin' && sfs !== 'none') {
+      json(res, 403, { ok: false, code: 'csrf_fetch_site', error: 'Cross-site or cross-port browser requests are not allowed' });
+      return false;
+    }
+  }
+  const hasBridgeHeader = req.headers['x-review-bridge'] === '1';
+  const isJsonContentType = /^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '');
+  if (mode === 'json') {
+    if (!isJsonContentType) {
+      json(res, 415, { ok: false, code: 'unsupported_media_type', error: 'Endpoint requires Content-Type: application/json' });
+      return false;
+    }
+  } else if (mode === 'upload') {
+    if (!hasBridgeHeader) {
+      json(res, 403, { ok: false, code: 'csrf_bridge_header', error: 'Upload requires X-Review-Bridge: 1 header' });
+      return false;
+    }
+  } else if (mode === 'shutdown') {
+    const mediaType = baseContentType(req.headers['content-type']);
+    if (req.headers.origin !== undefined && !hasBridgeHeader && !isJsonContentType) {
+      json(res, 415, { ok: false, code: 'unsupported_media_type', error: 'Browser shutdown POST requires X-Review-Bridge: 1 or Content-Type: application/json' });
+      return false;
+    }
+    if (CORS_SAFELISTED_TYPES.has(mediaType) && !hasBridgeHeader) {
+      json(res, 415, { ok: false, code: 'unsupported_media_type', error: 'Simple CORS-safelisted POST requires X-Review-Bridge: 1' });
+      return false;
+    }
+  }
+  return true;
+}
+
 let lastTouch = Date.now();
 const server = createServer(async (req, res) => {
   try {
@@ -379,27 +381,21 @@ const server = createServer(async (req, res) => {
     const url = req.url || '/';
 
     if (url.startsWith('/__review/')) {
-      if (url.split('?')[0] === '/__review/command') {
-        if (req.method !== 'POST') return json(res, 405, { ok: false, code: 'command_method', error: 'Use POST for commands' });
-        const allowedOrigin = `http://127.0.0.1:${server.address().port}`;
-        if (req.headers.host !== `127.0.0.1:${server.address().port}`
-            || (req.headers.origin !== undefined && req.headers.origin !== allowedOrigin)
-            || req.headers['sec-fetch-site'] === 'cross-site') {
-          return json(res, 403, { ok: false, code: 'command_origin', error: 'Cross-origin commands are not allowed' });
-        }
-        if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {
-          return json(res, 415, { ok: false, code: 'command_content_type', error: 'Command requires application/json' });
-        }
+      const pathname = url.split('?')[0];
+      if (pathname === '/__review/command') {
+        if (!guardLocalMutation(req, res, 'json')) return;
         try {
           return json(res, 200, await runBrowserCommand(COMMAND_SURFACE, JSON.parse(await readBody(req))));
         } catch (error) { return json(res, 400, { ok: false, code: 'command_request', error: error.message }); }
       }
-      if (url.startsWith('/__review/version')) return json(res, 200, { token: versionToken() });
-      if (url.startsWith('/__review/shutdown')) {
+      if (pathname === '/__review/version') return json(res, 200, { token: await versionToken() });
+      if (pathname === '/__review/shutdown') {
+        if (!guardLocalMutation(req, res, 'shutdown')) return;
         json(res, 200, { ok: true });
         return setTimeout(() => shutdownWithReason('shutdown', 'requested via /__review/shutdown', 0), 20);
       }
-      if (url.startsWith('/__review/write') && req.method === 'POST') {
+      if (pathname === '/__review/write') {
+        if (!guardLocalMutation(req, res, 'json')) return;
         if (FEEDBACK === null) return json(res, 409, { ok: false, error: '这个面没有 feedback 文件（surface 里没写 feedback）' });
         const admitted = admitWrite(PROJECT_ROOT_LEXICAL, FEEDBACK, 'feedback');
         if (!admitted.ok) return json(res, admitted.status, { ok: false, error: admitted.error });
@@ -412,9 +408,10 @@ const server = createServer(async (req, res) => {
             const logTarget = join(dirname(admitted.target), 'wake-log.jsonl');
             const logAdmitted = canWrite(PROJECT_ROOT, logTarget);
             if (logAdmitted.ok) {
-              const submissionId = typeof payload?.submission_id === 'string' && payload.submission_id
-                ? payload.submission_id
-                : null;
+              const headerSid = typeof req.headers['x-review-submission-id'] === 'string'
+                ? req.headers['x-review-submission-id'].trim()
+                : '';
+              const submissionId = headerSid || null;
               appendFileSync(logAdmitted.target, JSON.stringify({
                 at: new Date().toISOString(),
                 kind: 'write',
@@ -429,28 +426,26 @@ const server = createServer(async (req, res) => {
           return json(res, 200, { ok: true, path: admitted.target, persisted: true });
         } catch (error) { return json(res, 400, { ok: false, error: error.message }); }
       }
-      if (url.split('?')[0] === '/__review/draft' && req.method === 'GET') {
-        // 读回草稿：刷新 / 重开之后，未提交的批注还在。读不到就是 null，不是错误。
-        if (DRAFT === null) return json(res, 200, { draft: null, note: '这个面没有声明 draft' });
-        const landed = landingOf(PROJECT_ROOT_LEXICAL, DRAFT);
-        if (!landed.ok) {
-          return json(res, statusForReason(landed.reason), { draft: null, error: 'draft 越出 project_root 或经过越界符号链接，拒绝读取' });
+      if (pathname === '/__review/draft') {
+        if (req.method === 'GET') {
+          // 读回草稿：刷新 / 重开之后，未提交的批注还在。读不到就是 null，不是错误。
+          if (DRAFT === null) return json(res, 200, { draft: null, note: '这个面没有声明 draft' });
+          const landed = landingOf(PROJECT_ROOT_LEXICAL, DRAFT);
+          if (!landed.ok) {
+            return json(res, statusForReason(landed.reason), { draft: null, error: 'draft 越出 project_root 或经过越界符号链接，拒绝读取' });
+          }
+          try {
+            return json(res, 200, { draft: JSON.parse(readFileSync(landed.target, 'utf8')) });
+          } catch {
+            return json(res, 200, { draft: null });
+          }
         }
-        try {
-          return json(res, 200, { draft: JSON.parse(readFileSync(landed.target, 'utf8')) });
-        } catch {
-          return json(res, 200, { draft: null });
-        }
-      }
-      if (url.startsWith('/__review/draft') && req.method === 'POST') {
+        if (!guardLocalMutation(req, res, 'json')) return;
         if (DRAFT === null) return json(res, 409, { ok: false, error: '这个面没有 draft 文件（surface 里没写 draft）' });
         const admitted = admitWrite(PROJECT_ROOT_LEXICAL, DRAFT, 'draft');
         if (!admitted.ok) return json(res, admitted.status, { ok: false, error: admitted.error });
-        if (FEEDBACK !== null) {
-          const fbLanding = landingOf(PROJECT_ROOT_LEXICAL, FEEDBACK);
-          if (DRAFT === FEEDBACK || (fbLanding.ok && admitted.target === fbLanding.target)) {
-            return json(res, 409, { ok: false, error: 'draft 和 feedback 是同一个文件：草稿会顶掉决定' });
-          }
+        if (FEEDBACK !== null && pathsCollide(PROJECT_ROOT_LEXICAL, DRAFT, FEEDBACK)) {
+          return json(res, 409, { ok: false, error: 'draft 和 feedback 是同一个文件：草稿会顶掉决定' });
         }
         try {
           const payload = JSON.parse(await readBody(req));
@@ -458,19 +453,20 @@ const server = createServer(async (req, res) => {
           return json(res, 200, { ok: true, path: admitted.target });
         } catch (error) { return json(res, 400, { ok: false, error: error.message }); }
       }
-      if (url.startsWith('/__review/capabilities')) {
+      if (pathname === '/__review/capabilities') {
         // `capabilities` 的含义是「**这个面现在真正能用的**」= 宿主支持 ∩ surface 声明。
         return json(res, 200, {
           capabilities: EFFECTIVE_CAPABILITIES,
-          waiter_online: readWaiterStatus(surfacePath).online,
+          waiter_online: readWaiterStatus(surfacePath, { waiterFile: WAITER_FILE }).online,
         });
       }
-      if (url.startsWith('/__review/bridge.js')) {
-        const bridge = readFileSync(join(HERE, '..', 'assets', 'review-bridge.js'));
+      if (pathname === '/__review/bridge.js') {
+        const bridge = readCachedAsset(BRIDGE_ASSET_PATH);
         res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'content-length': bridge.length, 'cache-control': 'no-store' });
         return res.end(bridge);
       }
-      if (url.startsWith('/__review/upload') && req.method === 'POST') {
+      if (pathname === '/__review/upload') {
+        if (!guardLocalMutation(req, res, 'upload')) return;
         if (!EFFECTIVE_CAPABILITIES.includes('asset-upload')) {
           return json(res, 403, { ok: false, error: '这个 surface 没有声明 asset-upload 能力，拒绝上传' });
         }
@@ -503,17 +499,33 @@ const server = createServer(async (req, res) => {
           });
         } catch (error) { return json(res, 400, { ok: false, error: error.message }); }
       }
-      if (url.startsWith('/__review/wake') && req.method === 'POST') {
+      if (pathname === '/__review/wake') {
+        if (!guardLocalMutation(req, res, 'json')) return;
         const wakeAdmitted = admitWrite(PROJECT_ROOT_LEXICAL, WAKE_LOG, 'wake-log');
         if (!wakeAdmitted.ok) return json(res, wakeAdmitted.status, { ok: false, error: wakeAdmitted.error });
         try {
           const payload = JSON.parse((await readBody(req)) || '{}');
+          const unit = String(payload.unit ?? '');
           // 页面可以用整句覆盖（例如"整套提交"要说的不是"只重出这一页"）
-          const template = payload.text ? String(payload.text) : String(doc.wake.text);
-          const text = template.replace('{unit}', String(payload.unit ?? ''));
+          const template = typeof payload.text === 'string' && payload.text !== '' ? payload.text : String(doc.wake.text);
+          const text = template.replace('{unit}', () => unit).trim();
+          if (text === '') {
+            return json(res, 409, { ok: false, error: '唤醒文案为空，拒绝发一句空话' });
+          }
+          const bodySid = typeof payload.submissionId === 'string' ? payload.submissionId.trim() : '';
+          const headerSid = typeof req.headers['x-review-submission-id'] === 'string'
+            ? req.headers['x-review-submission-id'].trim()
+            : '';
+          const submissionId = bodySid || headerSid || null;
           mkdirSync(dirname(wakeAdmitted.target), { recursive: true });
-          appendFileSync(wakeAdmitted.target, JSON.stringify({ at: new Date().toISOString(), kind: 'wake', unit: payload.unit ?? null, text }) + '\n', 'utf8');
-          const waiterStatus = readWaiterStatus(surfacePath);
+          appendFileSync(wakeAdmitted.target, JSON.stringify({
+            at: new Date().toISOString(),
+            kind: 'wake',
+            unit: payload.unit ?? null,
+            text,
+            submission_id: submissionId,
+          }) + '\n', 'utf8');
+          const waiterStatus = readWaiterStatus(surfacePath, { waiterFile: WAITER_FILE });
           if (waiterStatus.online) {
             console.log(`\n>>> 这一页定了（${payload.unit ?? '未指名'}）：${text}\n>>> 已通知在线监听的对话（wait）。\n`);
             return json(res, 200, { ok: true, woke: true, via: 'waiter', log: wakeAdmitted.target });
@@ -548,8 +560,7 @@ const server = createServer(async (req, res) => {
       const block = '<script>window.__REVIEW_BASE__="/"</script>\n<script src="/__review/bridge.js"></script>';
       let html = injectBlock(readFileSync(target, 'utf8'), '{{REVIEW_BRIDGE}}', block);
       if (ANNOTATE) {
-        const annotateSource = readFileSync(join(HERE, '..', 'assets', 'annotate', 'annotate.js'), 'utf8')
-          .replaceAll('</script', '<\\/script');
+        const annotateSource = readCachedAsset(ANNOTATE_ASSET_PATH, (src) => src.replaceAll('</script', '<\\/script'));
         html = injectBlock(html, '{{REVIEW_ANNOTATE}}', '<script>\n' + annotateSource + '\n</script>');
       }
       const bytes = Buffer.from(html, 'utf8');
@@ -667,9 +678,15 @@ server.listen(portArg, '127.0.0.1', () => {
   }
   console.log(JSON.stringify({
     valid: true, status: 'waiting_for_human', opened, url,
+    pid: process.pid, port: actual,
     surface: doc.id, feedback_path: FEEDBACK, wake_log: WAKE_LOG,
     next_action_zh: '可后台挂载 review-host.mjs wait 自动唤醒；若未监听，审完回到对话说一声即可。'
   }, null, 2));
+  if (typeof process.send === 'function' && process.connected) {
+    try {
+      process.send({ type: 'ready', port: actual, url, pid: process.pid });
+    } catch { /* parent disconnected or non-IPC */ }
+  }
 });
 
 process.on('unhandledRejection', (reason) => {

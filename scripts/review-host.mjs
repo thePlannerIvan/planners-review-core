@@ -38,14 +38,16 @@
  * 页面在哪、serve 哪棵树、反馈写哪、盯哪些文件，全部从那份文档里读。
  * 它导出上面那些函数，所以 Node 侧的测试可以直接 import（不必起进程）。
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
-  closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync,
-  realpathSync, renameSync, statSync, unlinkSync, watch, writeFileSync,
+  closeSync, existsSync, mkdirSync, openSync, readFileSync,
+  realpathSync, renameSync, rmSync, statSync, unlinkSync, watch, writeFileSync,
 } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { atomicWriteSync } from './lib/review-seam-core.mjs';
+import { formatValidationText, validateSurfaceFile } from './validate-surface.mjs';
 
 export const CONTRACT_VERSION = 'review-surface/2.0.0';
 export const BRIDGE_PLACEHOLDER = '{{REVIEW_BRIDGE}}';
@@ -59,7 +61,6 @@ export const DEFAULT_WAITER_HEARTBEAT_MS = 3000;
 export const DEFAULT_WAITER_FALLBACK_MS = 5000;
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const VALIDATE_SCRIPT = resolve(HERE, 'validate-surface.mjs');
 const SERVE_SCRIPT = resolve(HERE, 'serve-review.mjs');
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -125,9 +126,9 @@ export function writeSurface(surface, document) {
 export function validateSurface(surface) {
   const path = resolve(surface);
   if (!existsSync(path)) throw new Error('还没有审阅面：先跑生成审阅面那一步，写出 ' + path);
-  const result = spawnSync(process.execPath, [VALIDATE_SCRIPT, path, '--text'], { encoding: 'utf8' });
-  if (result.status !== 0) {
-    throw new Error('审阅面不合规（' + path + '）：\n' + text(result.stdout || result.stderr).trim());
+  const report = validateSurfaceFile(path);
+  if (!report.valid) {
+    throw new Error('审阅面不合规（' + path + '）：\n' + formatValidationText(report).trim());
   }
   return true;
 }
@@ -299,6 +300,8 @@ function logTail(log, chars = 600) {
 /**
  * 起无插件宿主：`node <本模组>/scripts/serve-review.mjs <surface> --port <port> --no-open`。
  * 用 `process.execPath` —— 不猜 PATH 上有没有 node：我们**就是** node。
+ * 优先走 Node IPC 首帧就绪握手（省去 100ms 轮询延迟），收到后立即 `disconnect()` + `unref()`
+ * 保持后台守护进程独立存活；非 IPC 场景优雅回退到读日志自证。
  */
 export async function startHost(surface, port = 0) {
   const paths = surfacePaths(surface);
@@ -310,37 +313,103 @@ export async function startHost(surface, port = 0) {
   try {
     child = spawn(process.execPath,
       [SERVE_SCRIPT, paths.surface, '--port', String(port), '--no-open', '--log', log],
-      { detached: true, stdio: ['ignore', fd, fd] });
+      { detached: true, stdio: ['ignore', fd, fd, 'ipc'] });
   } finally {
     closeSync(fd);                                           // 子进程已拿到它自己那份
   }
-  child.unref();
   const startedAt = new Date().toISOString();
-  for (let i = 0; i < 80; i += 1) {
-    await sleep(100);
-    // **先看句柄**：这里要的是退出码（把"起不来"和"起来了但没自证"分开报），
-    // 而不是"pid 还在不在"。裸 kill(pid,0) 在别的运行时里会把僵尸当活着（见文件头）。
-    if (child.exitCode !== null || child.signalCode !== null) {
-      throw new Error('审阅宿主启动失败（退出码 ' + child.exitCode + '）；日志：' + log
-        + '\n' + logTail(log));
-    }
-    const report = startupReport(readFileSync(log, 'utf8'));
-    if (report && report.url) {
-      const state = {
-        pid: report.pid || child.pid,
-        port: portOf(report.url),
-        url: String(report.url),
-        surface: paths.surface,
-        log,
-        feedback_path: paths.feedback ? String(paths.feedback) : null,
-        wake_log: String(paths.wakeLog),
-        started_at: startedAt,
-      };
-      writeFileSync(hostStatePath(paths.surface), JSON.stringify(state, null, 2) + '\n', 'utf8');
-      return state;
-    }
-  }
-  throw new Error('审阅宿主起来了但没有自证（日志里没有带 url 的启动报告）：' + log);
+
+  const ready = await new Promise((resolveReady, rejectReady) => {
+    let settled = false;
+    let pollTimer = null;
+    let timeoutTimer = null;
+
+    const cleanup = () => {
+      if (pollTimer) clearInterval(pollTimer);
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      child.off('message', onMessage);
+      child.off('exit', onExit);
+      child.off('error', onError);
+      try {
+        if (child.connected) child.disconnect();
+      } catch { /* already disconnected */ }
+      child.unref();
+    };
+
+    const succeed = (info) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolveReady(info);
+    };
+
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectReady(error);
+    };
+
+    const onMessage = (msg) => {
+      if (msg && typeof msg === 'object' && msg.type === 'ready' && msg.url) {
+        succeed({
+          pid: msg.pid || child.pid,
+          port: Number.isInteger(msg.port) && msg.port > 0 ? msg.port : portOf(msg.url),
+          url: String(msg.url),
+        });
+      }
+    };
+
+    const onExit = (code) => {
+      fail(new Error('审阅宿主启动失败（退出码 ' + code + '）；日志：' + log + '\n' + logTail(log)));
+    };
+
+    const onError = (error) => {
+      fail(new Error('审阅宿主启动异常：' + error.message));
+    };
+
+    child.on('message', onMessage);
+    child.once('exit', onExit);
+    child.once('error', onError);
+
+    // 优雅回退：如果子进程不发 IPC（或先写日志），每 100ms 兜底检查日志自证
+    pollTimer = setInterval(() => {
+      if (settled) return;
+      if (child.exitCode !== null || child.signalCode !== null) {
+        onExit(child.exitCode);
+        return;
+      }
+      try {
+        const report = startupReport(readFileSync(log, 'utf8'));
+        if (report && report.url) {
+          succeed({
+            pid: report.pid || child.pid,
+            port: portOf(report.url),
+            url: String(report.url),
+          });
+        }
+      } catch { /* log not ready yet */ }
+    }, 100);
+    pollTimer.unref?.();
+
+    timeoutTimer = setTimeout(() => {
+      fail(new Error('审阅宿主起来了但没有自证（日志里没有带 url 的启动报告）：' + log));
+    }, 8000);
+    timeoutTimer.unref?.();
+  });
+
+  const state = {
+    pid: ready.pid,
+    port: ready.port,
+    url: ready.url,
+    surface: paths.surface,
+    log,
+    feedback_path: paths.feedback ? String(paths.feedback) : null,
+    wake_log: String(paths.wakeLog),
+    started_at: startedAt,
+  };
+  writeFileSync(hostStatePath(paths.surface), JSON.stringify(state, null, 2) + '\n', 'utf8');
+  return state;
 }
 
 export function portOf(url) {
@@ -352,34 +421,162 @@ export function portOf(url) {
   }
 }
 
-/**
- * 停掉一个宿主。**报 true 才算收干净。**
- * 先 SIGTERM，等；没走就升级 SIGKILL —— `serve-review.mjs` 的 SIGTERM 处理器要等已有连接
- * 关干净，浏览器留着 keep-alive 时就可能一直不返回。
- */
-export async function stopHost(state, timeout = 5.0) {
-  const pid = (state || {}).pid;
-  if (!pid) return false;
-  if (!pidAlive(pid)) return true;                           // 已经走了
+function readProcessCommandLine(pid) {
+  const numericPid = Number(pid);
+  if (!Number.isInteger(numericPid) || numericPid <= 0) return null;
+  if (process.platform === 'win32') {
+    const ps = spawnSync(
+      'powershell',
+      ['-NoProfile', '-Command', `(Get-CimInstance Win32_Process -Filter "ProcessId = ${numericPid}").CommandLine`],
+      { encoding: 'utf8', timeout: 3000 },
+    );
+    if (!ps.error && ps.status === 0 && ps.stdout.trim()) {
+      return ps.stdout.trim();
+    }
+    const wmic = spawnSync(
+      'wmic',
+      ['process', 'where', `ProcessId=${numericPid}`, 'get', 'CommandLine', '/value'],
+      { encoding: 'utf8', timeout: 3000 },
+    );
+    if (!wmic.error && wmic.status === 0) {
+      const m = /CommandLine=(.+)/i.exec(wmic.stdout || '');
+      if (m && m[1].trim()) return m[1].trim();
+    }
+    return null;
+  }
+  for (const field of ['command=', 'args=']) {
+    const res = spawnSync('ps', ['-o', field, '-p', String(numericPid)], { encoding: 'utf8', timeout: 3000 });
+    if (!res.error && res.status === 0) {
+      const line = String(res.stdout || '').trim();
+      if (line) return line;
+    }
+  }
+  return null;
+}
+
+function pathVariants(filePath) {
+  const variants = new Set();
+  if (!filePath || typeof filePath !== 'string') return variants;
+  const raw = filePath.trim();
+  if (!raw) return variants;
+  variants.add(raw);
+  const abs = resolve(raw);
+  variants.add(abs);
   try {
-    process.kill(Number(pid), 'SIGTERM');
+    variants.add(realpathSync(abs));
   } catch {
-    return !pidAlive(pid);
+    try {
+      variants.add(join(realpathSync(dirname(abs)), basename(abs)));
+    } catch { /* parent missing */ }
+  }
+  return variants;
+}
+
+function commandLineContainsPath(cmdline, candidatePath) {
+  let idx = cmdline.indexOf(candidatePath);
+  while (idx >= 0) {
+    const before = idx === 0 ? '' : cmdline[idx - 1];
+    const after = idx + candidatePath.length >= cmdline.length ? '' : cmdline[idx + candidatePath.length];
+    const beforeOk = before === '' || /\s|["'=]/.test(before);
+    const afterOk = after === '' || /\s|["']/.test(after);
+    if (beforeOk && afterOk) return true;
+    idx = cmdline.indexOf(candidatePath, idx + 1);
+  }
+  return false;
+}
+
+/**
+ * 核验目标 PID 确实属于对应审阅面的 `serve-review.mjs` 本地宿主进程，防止 PID 复用误杀无关进程。
+ */
+export function verifyHostProcess(state) {
+  const pid = Number((state || {}).pid);
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return { ok: false, reason: '缺少有效 pid', command: null };
+  }
+  const cmdline = readProcessCommandLine(pid);
+  if (!cmdline) {
+    return { ok: false, reason: `无法读取 PID ${pid} 的命令行，拒绝发送终止信号`, command: null };
+  }
+  if (!/(?:^|[\s"'/\\])serve-review\.mjs(?=$|[\s"'])/.test(cmdline)) {
+    return {
+      ok: false,
+      reason: `PID ${pid} 不是 serve-review.mjs 进程（实际：${cmdline.slice(0, 120)}）`,
+      command: cmdline,
+    };
+  }
+  if (state && typeof state.surface === 'string' && state.surface.trim() !== '') {
+    const surfaceMatched = Array.from(pathVariants(state.surface)).some((v) => commandLineContainsPath(cmdline, v));
+    if (!surfaceMatched) {
+      return {
+        ok: false,
+        reason: `PID ${pid} 属于其他审阅面，与 ${state.surface} 不匹配`,
+        command: cmdline,
+      };
+    }
+  } else if (state && typeof state.log === 'string' && state.log.trim() !== '') {
+    const logMatched = Array.from(pathVariants(state.log)).some((v) => commandLineContainsPath(cmdline, v));
+    if (!logMatched) {
+      return {
+        ok: false,
+        reason: `PID ${pid} 的日志路径与 ${state.log} 不匹配`,
+        command: cmdline,
+      };
+    }
+  }
+  return { ok: true, reason: 'verified', command: cmdline };
+}
+
+/**
+ * 停掉一个宿主并返回结构化诊断（含 PID 身份核验防复用误杀）。
+ */
+export async function stopHostDetailed(state, timeout = 5.0) {
+  const pid = Number((state || {}).pid);
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return { stopped: false, refused: false, reason: 'missing_pid', pid: null };
+  }
+  if (!pidAlive(pid)) {
+    return { stopped: true, refused: false, reason: 'already_exited', pid };
+  }
+  const verified = verifyHostProcess(state);
+  if (!verified.ok) {
+    process.stderr.write(`[review-host] 拒绝停止 PID ${pid}：${verified.reason}\n`);
+    return { stopped: false, refused: true, reason: verified.reason, pid };
+  }
+  try {
+    process.kill(pid, 'SIGTERM');
+  } catch {
+    return { stopped: !pidAlive(pid), refused: false, reason: !pidAlive(pid) ? 'already_exited' : 'kill_failed', pid };
   }
   let deadline = Date.now() + timeout * 1000;
   while (Date.now() < deadline) {
-    if (!pidAlive(pid)) return true;
+    if (!pidAlive(pid)) return { stopped: true, refused: false, reason: 'stopped', pid };
     await sleep(100);
   }
+  // 升级 SIGKILL 前再次核验身份，防止优雅退出窗口内 PID 被复用
+  const reVerified = verifyHostProcess(state);
+  if (!reVerified.ok) {
+    if (!pidAlive(pid)) return { stopped: true, refused: false, reason: 'stopped', pid };
+    process.stderr.write(`[review-host] 拒绝升级 SIGKILL 给 PID ${pid}：${reVerified.reason}\n`);
+    return { stopped: false, refused: true, reason: reVerified.reason, pid };
+  }
   try {
-    process.kill(Number(pid), 'SIGKILL');
+    process.kill(pid, 'SIGKILL');
   } catch { /* 已经没了 */ }
   deadline = Date.now() + 2000;
   while (Date.now() < deadline) {
-    if (!pidAlive(pid)) return true;
+    if (!pidAlive(pid)) return { stopped: true, refused: false, reason: 'killed', pid };
     await sleep(100);
   }
-  return false;
+  return { stopped: false, refused: false, reason: 'timeout', pid };
+}
+
+/**
+ * 停掉一个宿主。**报 true 才算收干净。**
+ * 先核验目标 PID 确实是对应审阅面的 `serve-review.mjs`，再 SIGTERM → SIGKILL。
+ */
+export async function stopHost(state, timeout = 5.0) {
+  const result = await stopHostDetailed(state, timeout);
+  return result.stopped;
 }
 
 /**
@@ -418,24 +615,15 @@ export async function openReview(surface, port = 0, openBrowser = true) {
 
 /* ------------------------------------------------------------------ 监听租约与后台 wait */
 
+const WAITER_LOCK_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+const LOCK_CONTENTION_CODES = new Set(['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES', 'EBUSY']);
+
+function sleepSync(ms) {
+  Atomics.wait(WAITER_LOCK_SLEEP_BUF, 0, 0, Math.max(1, ms));
+}
+
 function atomicWriteJson(filePath, data) {
-  const dir = dirname(filePath);
-  mkdirSync(dir, { recursive: true });
-  const mode = existsSync(filePath) ? (statSync(filePath).mode & 0o777) : 0o644;
-  const temp = join(dir, `.${basename(filePath)}.${process.pid}.${randomUUID()}.tmp`);
-  const fd = openSync(temp, 'wx', mode);
-  try {
-    writeFileSync(fd, JSON.stringify(data, null, 2) + '\n', 'utf8');
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  try {
-    renameSync(temp, filePath);
-  } catch (error) {
-    try { unlinkSync(temp); } catch { /* ignore cleanup */ }
-    throw error;
-  }
+  atomicWriteSync(filePath, JSON.stringify(data, null, 2) + '\n');
 }
 
 function readJsonOrNull(filePath) {
@@ -447,9 +635,130 @@ function readJsonOrNull(filePath) {
   }
 }
 
+function waiterLockPath(waiterFile) {
+  const abs = resolve(waiterFile);
+  return join(dirname(abs), `.${basename(abs)}.lock`);
+}
+
+function isStaleLock(lockDir, staleMs) {
+  const owner = readJsonOrNull(join(lockDir, 'owner.json'));
+  if (owner) {
+    if (Number.isInteger(owner.pid) && owner.pid > 0 && !pidAlive(owner.pid)) return true;
+    if (typeof owner.acquired_at === 'number' && Number.isFinite(owner.acquired_at)) {
+      return (Date.now() - owner.acquired_at) > staleMs;
+    }
+    return false;
+  }
+  try {
+    const st = statSync(lockDir);
+    return (Date.now() - st.mtimeMs) > Math.min(staleMs, 2000);
+  } catch {
+    return false;
+  }
+}
+
+function releaseWaiterLock(lockDir, nonce) {
+  const owner = readJsonOrNull(join(lockDir, 'owner.json'));
+  if (!owner || owner.nonce !== nonce) return;
+  const trash = `${lockDir}.rel.${process.pid}.${nonce}`;
+  try {
+    renameSync(lockDir, trash);
+    rmSync(trash, { recursive: true, force: true });
+  } catch { /* already gone or recovered */ }
+}
+
+/**
+ * Pure-Node synchronous atomic lock directory for waiter lease transitions:
+ * create temp dir + owner.json -> atomic `renameSync` into `lockDir` (POSIX
+ * refuses overwriting a non-empty directory), nonce-verified release, and
+ * dead-PID / timeout stale lock recovery.
+ */
+export function withWaiterLockSync(waiterFile, fn, { timeoutMs = 5000, staleMs = 15000 } = {}) {
+  const abs = resolve(waiterFile);
+  const parentDir = dirname(abs);
+  const lockDir = waiterLockPath(abs);
+  mkdirSync(parentDir, { recursive: true });
+  const deadline = Date.now() + timeoutMs;
+
+  for (;;) {
+    const nonce = randomUUID();
+    const tempDir = join(parentDir, `.${basename(abs)}.lock.${process.pid}.${nonce}.tmp`);
+    try {
+      mkdirSync(tempDir);
+      writeFileSync(
+        join(tempDir, 'owner.json'),
+        JSON.stringify({ pid: process.pid, nonce, acquired_at: Date.now() }) + '\n',
+        'utf8',
+      );
+      renameSync(tempDir, lockDir);
+    } catch (error) {
+      try { rmSync(tempDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      if (!LOCK_CONTENTION_CODES.has(error?.code)) throw error;
+      if (isStaleLock(lockDir, staleMs)) {
+        const staleTrash = `${lockDir}.stale.${process.pid}.${nonce}`;
+        try {
+          renameSync(lockDir, staleTrash);
+          rmSync(staleTrash, { recursive: true, force: true });
+        } catch { /* another contender already recovered it */ }
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`获取监听租约锁超时（${lockDir}）`);
+      }
+      sleepSync(5);
+      continue;
+    }
+
+    try {
+      return fn();
+    } finally {
+      releaseWaiterLock(lockDir, nonce);
+    }
+  }
+}
+
+export function registerWaiterLease(waiterFile, lease, lockOpts = {}) {
+  const abs = resolve(waiterFile);
+  return withWaiterLockSync(abs, () => {
+    atomicWriteJson(abs, lease);
+    return lease;
+  }, lockOpts);
+}
+
+export function heartbeatWaiterLease(waiterFile, waiterId, { nowMs = Date.now(), ttlMs = DEFAULT_WAITER_TTL_MS } = {}, lockOpts = {}) {
+  const abs = resolve(waiterFile);
+  return withWaiterLockSync(abs, () => {
+    const current = readJsonOrNull(abs);
+    if (!current || current.waiter_id !== waiterId || current.status !== 'active') {
+      return { ok: false, superseded: true, current };
+    }
+    const updated = {
+      ...current,
+      status: 'active',
+      heartbeat_at: new Date(nowMs).toISOString(),
+      expires_at: new Date(nowMs + ttlMs).toISOString(),
+    };
+    atomicWriteJson(abs, updated);
+    return { ok: true, superseded: false, lease: updated };
+  }, lockOpts);
+}
+
+export function releaseWaiterLease(waiterFile, waiterId, lockOpts = {}) {
+  const abs = resolve(waiterFile);
+  if (!existsSync(abs)) return { released: false, current: null };
+  return withWaiterLockSync(abs, () => {
+    const current = readJsonOrNull(abs);
+    if (current && current.waiter_id === waiterId && current.status === 'active') {
+      try { unlinkSync(abs); } catch { /* ignore */ }
+      return { released: true, current };
+    }
+    return { released: false, current };
+  }, lockOpts);
+}
+
 /** 单点真源：当前审阅面是否有未过期且 PID 真实存活的后台 wait 监听。 */
-export function readWaiterStatus(surface, { now = () => Date.now() } = {}) {
-  const waiterFile = waiterStatePath(surface);
+export function readWaiterStatus(surface, { now = () => Date.now(), waiterFile: explicitWaiterFile = null } = {}) {
+  const waiterFile = explicitWaiterFile ? resolve(explicitWaiterFile) : waiterStatePath(surface);
   const lease = readJsonOrNull(waiterFile);
   if (!lease) return { online: false, status: 'none', lease: null, path: waiterFile };
   if (lease.status === 'superseded') return { online: false, status: 'superseded', lease, path: waiterFile };
@@ -468,32 +777,112 @@ export function readWaiterStatus(surface, { now = () => Date.now() } = {}) {
 export function preemptWaiter(surface, { takenBy = 'dsh', sessionId = null } = {}) {
   const waiterFile = waiterStatePath(surface);
   if (!existsSync(waiterFile)) return { ok: true, preempted: false };
-  const current = readJsonOrNull(waiterFile);
-  if (!current || current.status !== 'active') return { ok: true, preempted: false };
   const label = takenBy && takenBy !== 'dsh'
     ? String(takenBy)
     : (sessionId ? `dsh:${sessionId}` : 'dsh');
-  atomicWriteJson(waiterFile, {
-    ...current,
-    status: 'superseded',
-    taken_by: label,
+  return withWaiterLockSync(waiterFile, () => {
+    const current = readJsonOrNull(waiterFile);
+    if (!current || current.status !== 'active') return { ok: true, preempted: false };
+    atomicWriteJson(waiterFile, {
+      ...current,
+      status: 'superseded',
+      taken_by: label,
+    });
+    return { ok: true, preempted: true, waiter_id: current.waiter_id ?? null, taken_by: label };
   });
-  return { ok: true, preempted: true, waiter_id: current.waiter_id ?? null, taken_by: label };
 }
 
-function readWakeEntries(wakeLogPath) {
-  if (!existsSync(wakeLogPath)) return [];
-  let raw = '';
-  try { raw = readFileSync(wakeLogPath, 'utf8'); } catch { return []; }
-  const out = [];
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      out.push(JSON.parse(trimmed));
-    } catch { /* 忽略半行写入瞬间 */ }
+function sha256Buffer(buf) {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+function parseCompleteWakeLines(buf, startOffset) {
+  const entries = [];
+  let pos = startOffset;
+  let nextOffset = startOffset;
+  while (pos < buf.length) {
+    const nl = buf.indexOf(0x0a, pos);
+    if (nl >= 0) {
+      const line = buf.subarray(pos, nl).toString('utf8').trim();
+      nextOffset = nl + 1;
+      pos = nl + 1;
+      if (!line) continue;
+      try {
+        entries.push(JSON.parse(line));
+      } catch { /* ignore malformed complete line */ }
+    } else {
+      const tail = buf.subarray(pos).toString('utf8').trim();
+      if (!tail) {
+        nextOffset = buf.length;
+      } else {
+        try {
+          entries.push(JSON.parse(tail));
+          nextOffset = buf.length;
+        } catch {
+          // Partial line mid-write: keep nextOffset at start of this line until completed
+        }
+      }
+      break;
+    }
   }
-  return out;
+  return { entries, nextOffset };
+}
+
+export function createWakeLogCursor(wakeLogPath) {
+  const cursor = { ino: null, size: 0, byteOffset: 0, entryCount: 0, headHash: null };
+  if (!existsSync(wakeLogPath)) return cursor;
+  try {
+    const st = statSync(wakeLogPath);
+    const buf = readFileSync(wakeLogPath);
+    const { entries, nextOffset } = parseCompleteWakeLines(buf, 0);
+    cursor.ino = st.ino;
+    cursor.size = buf.length;
+    cursor.byteOffset = nextOffset;
+    cursor.entryCount = entries.length;
+    cursor.headHash = nextOffset > 0 ? sha256Buffer(buf.subarray(0, nextOffset)) : null;
+  } catch { /* leave empty baseline */ }
+  return cursor;
+}
+
+export function scanWakeLog(wakeLogPath, cursor) {
+  if (!existsSync(wakeLogPath)) {
+    cursor.ino = null;
+    cursor.size = 0;
+    cursor.byteOffset = 0;
+    cursor.entryCount = 0;
+    cursor.headHash = null;
+    return [];
+  }
+  let st;
+  let buf;
+  try {
+    st = statSync(wakeLogPath);
+    buf = readFileSync(wakeLogPath);
+  } catch {
+    return [];
+  }
+
+  const inodeChanged = cursor.ino !== null && st.ino !== cursor.ino;
+  const truncated = buf.length < cursor.byteOffset || buf.length < cursor.size;
+  const prefixChanged = !inodeChanged
+    && !truncated
+    && cursor.byteOffset > 0
+    && cursor.headHash !== null
+    && sha256Buffer(buf.subarray(0, cursor.byteOffset)) !== cursor.headHash;
+
+  if (inodeChanged || truncated || prefixChanged) {
+    cursor.byteOffset = 0;
+    cursor.entryCount = 0;
+    cursor.headHash = null;
+  }
+
+  const { entries, nextOffset } = parseCompleteWakeLines(buf, cursor.byteOffset);
+  cursor.ino = st.ino;
+  cursor.size = buf.length;
+  cursor.byteOffset = nextOffset;
+  cursor.entryCount += entries.length;
+  cursor.headHash = nextOffset > 0 ? sha256Buffer(buf.subarray(0, nextOffset)) : null;
+  return entries;
 }
 
 export async function waitForWake(surface, {
@@ -514,22 +903,10 @@ export async function waitForWake(surface, {
   const wakeDir = dirname(paths.wakeLog);
   mkdirSync(wakeDir, { recursive: true });
   const waiterFile = paths.waiter;
-  const baselineCount = readWakeEntries(paths.wakeLog).length;
+  const wakeCursor = createWakeLogCursor(paths.wakeLog);
   const waiterId = randomUUID();
   const startedMs = Date.now();
   const startedIso = new Date(startedMs).toISOString();
-
-  atomicWriteJson(waiterFile, {
-    contract: WAITER_CONTRACT,
-    waiter_id: waiterId,
-    session_id: activeSession,
-    pid: process.pid,
-    status: 'active',
-    taken_by: null,
-    started_at: startedIso,
-    heartbeat_at: startedIso,
-    expires_at: new Date(startedMs + safeTtlMs).toISOString(),
-  });
 
   return new Promise((done) => {
     let finished = false;
@@ -543,10 +920,7 @@ export async function waitForWake(surface, {
 
     const releaseOwnLease = () => {
       try {
-        const current = readJsonOrNull(waiterFile);
-        if (current && current.waiter_id === waiterId && current.status === 'active') {
-          unlinkSync(waiterFile);
-        }
+        releaseWaiterLease(waiterFile, waiterId);
       } catch { /* ignore cleanup failure */ }
     };
 
@@ -577,7 +951,7 @@ export async function waitForWake(surface, {
 
     const ensureOwnLease = () => {
       const current = readJsonOrNull(waiterFile);
-      if (!current || current.waiter_id !== waiterId || current.status === 'superseded') {
+      if (!current || current.waiter_id !== waiterId || current.status !== 'active') {
         finish(supersededPayload(current), { release: false });
         return null;
       }
@@ -596,9 +970,8 @@ export async function waitForWake(surface, {
           recheckQueued = false;
           if (finished) return;
           if (!ensureOwnLease()) return;
-          const entries = readWakeEntries(paths.wakeLog);
-          for (let i = baselineCount; i < entries.length; i += 1) {
-            const entry = entries[i];
+          const entries = scanWakeLog(paths.wakeLog, wakeCursor);
+          for (const entry of entries) {
             if (entry && entry.kind === 'wake') {
               finish({
                 ok: true,
@@ -626,14 +999,10 @@ export async function waitForWake(surface, {
     const heartbeat = () => {
       if (finished) return;
       try {
-        const current = ensureOwnLease();
-        if (!current) return;
-        const nowMs = Date.now();
-        atomicWriteJson(waiterFile, {
-          ...current,
-          heartbeat_at: new Date(nowMs).toISOString(),
-          expires_at: new Date(nowMs + safeTtlMs).toISOString(),
-        });
+        const res = heartbeatWaiterLease(waiterFile, waiterId, { nowMs: Date.now(), ttlMs: safeTtlMs });
+        if (!res.ok) {
+          finish(supersededPayload(res.current), { release: false });
+        }
       } catch { /* next heartbeat or check handles recovery */ }
     };
 
@@ -652,12 +1021,28 @@ export async function waitForWake(surface, {
       signal.addEventListener('abort', onAbort, { once: true });
     }
 
+    registerWaiterLease(waiterFile, {
+      contract: WAITER_CONTRACT,
+      waiter_id: waiterId,
+      session_id: activeSession,
+      pid: process.pid,
+      status: 'active',
+      taken_by: null,
+      started_at: startedIso,
+      heartbeat_at: startedIso,
+      expires_at: new Date(startedMs + safeTtlMs).toISOString(),
+    });
+    if (finished) {
+      releaseOwnLease();
+      return;
+    }
+
     watcher = watch(wakeDir, (_ev, filename) => {
       if (finished) return;
       if (!filename
           || filename === WAKE_LOG_NAME
           || filename === WAITER_STATE_NAME
-          || filename.startsWith(`.${WAITER_STATE_NAME}.`)) {
+          || (filename.startsWith(`.${WAITER_STATE_NAME}.`) && filename.endsWith('.tmp') && !filename.includes('.lock'))) {
         scheduleCheck();
       }
     });
@@ -769,7 +1154,7 @@ async function main(argv) {
     }
     case 'stop': {
       const state = stateFromArg(args.state) ?? hostState(surface);
-      return { stopped: await stopHost(state) };
+      return stopHostDetailed(state);
     }
     case 'open':
       // `open` 的默认就是"打开"——名字就是这么承诺的；无头/测试传 `--no-open`

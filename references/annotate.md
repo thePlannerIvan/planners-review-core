@@ -37,14 +37,14 @@
 
 由于产物只有一份文件，模型重生成、页面批注与并发修改可能同时发生。遵循以下四条规则避免静默覆盖：
 
-1. **整批提交与批次去重**：仅在用户点击「提交」时触发 `write` + `wake`；提交前所有修改以 900ms 防抖自动写入 `draft`。每次提交带唯一 `bundle_id`（批内批注 `id` 唯一），生产方记录已处理的 `bundle_id`，不重复应用旧批次。
-2. **产物自带版本标记**：生成 HTML 时写入 `<meta name="artifact-version" content="…">`（时间戳、UUID 或内容哈希），每次重新生成即更新取值。页面将该值写入 `base.version`；从旧版草稿恢复的批次会附带 `base.draft_stale: true`。
+1. **整批提交、编辑批次单号与全路径自动草稿**：仅在用户点击「提交」时触发 `write` + `wake`；提交前四类操作（含正文原地直改的 `input` / `blur`）均自动防抖写入 `draft`，并在页面关闭或切离（`pagehide`）时以 `keepalive: true`（本地宿主）或立即桥接冲刷尾笔改动。页面按编辑批次维护外层传输信封 `submissionId`（任一编辑或清空操作换新单号，失败重试或连点复用同一单号，绝不写入落盘 `annotations.json`）；同时每次提交仍带 `bundle_id` 供生产方去重记账。
+2. **产物版本标记与无版本号内容指纹守卫**：生成 HTML 时推荐写入 `<meta name="artifact-version" content="…">`（时间戳、UUID 或内容哈希），每次重新生成即更新取值，页面将其写入 `base.version`。若产物未声明任何显式版本号（`<meta name="artifact-version">` 与 `data-artifact-version` 均缺失），`annotate.js` 会在挂载编辑前对原始正文计算确定性内容指纹（`base.content_hash`，仅存入草稿、提交落盘前剥离），防止产物重生成后旧草稿静默覆写新版正文；从旧版草稿恢复的批次会附带 `base.draft_stale: true`。
 3. **版本漂移时以引文重锚**：`base.version` 与当前产物一致时，可直接走 `target.selector` 快路径；版本不一致或 `draft_stale: true` 时，以 `quote.exact / prefix / suffix` 与 `target.text` 重新锚定，无法确定定位则标为未锚定并向用户确认，不猜测改写。
 4. **重生成先收后改、局部 patch**：重新生成产物前先读取尚未应用的批注与草稿；优先对 HTML 目标节点或上游结构化源数据做局部修改并重编，避免无意识整文件覆盖。
 
 **侧栏与冲突提示**：
 - 页面收到 `review/changed` 且存在未提交批注时，顶部提示「产物已更新，当前还有 N 条未提交批注」，由用户选择「重新加载」或「继续」，不自动丢弃。
-- 刷新或重开页面时自动读取 `draft`：版本一致时静默恢复；版本变化时询问「恢复 / 忽略」，选择恢复则标记 `draft_stale: true`。
+- 刷新或重开页面时自动读取 `draft`：显式版本一致或无版本号 HTML 的 `base.content_hash` 一致时静默恢复；版本/内容指纹变化（或历史旧草稿缺少指纹）时弹出「恢复 / 忽略」提示条，绝不静默覆写新版正文，选择恢复则标记 `draft_stale: true`。
 - **单产物单审阅面**：同一产物建议仅由一个活跃审阅面持有；若同一入口已在另一审阅面打开，DSH 侧 `review_open` 会在 `warnings` 中提示。宿主的 `wake-log.jsonl` 记录追加式唤醒轨迹，可用于核对提交归属。
 
 ## 四、`artifact-annotations/1` 数据结构
@@ -119,4 +119,4 @@
 - `<canvas>` 内部绘制像素与跨域 `<iframe>` 内容不在宿主 DOM 中，无法点选。
 - SVG 文本支持点选与框选，不开启就地编辑（`<text>` 节点的 `contenteditable` 行为不可靠）。
 - 草稿仅保留当前一份用于刷新恢复，不维护多版本历史树。
-- 脚本运行在 Shadow DOM 内，仅在编辑模式下为叶子文字块临时附加 `contenteditable`；不访问 `localStorage`（不透明 iframe 中会抛 `SecurityError`），所有状态保存在内存与 `draft`；通信桥握手超过 1.5s 未连接时温和提示「审阅服务未连接」并禁用提交。
+- 脚本运行在 Shadow DOM 内，仅在编辑模式下为叶子文字块临时附加 `contenteditable`；不访问 `localStorage`（兼容严格沙箱 / 不透明 iframe 且避免跨会话串扰），所有状态保存在内存与 `draft`；通信桥握手超过 1.5s 未连接时温和提示「审阅服务未连接」并禁用提交。

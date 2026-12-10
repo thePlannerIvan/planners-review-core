@@ -148,11 +148,14 @@
       window.parent.postMessage(Object.assign({ __review: true, nonce: myNonce }, message), '*');
     }
 
-    function call(method, payload) {
+    function call(method, payload, extra) {
       return new Promise(function (resolve, reject) {
         var id = 'c' + (seq += 1);
         pending[id] = { resolve: resolve, reject: reject };
-        send({ type: 'call', id: id, method: method, payload: payload });
+        var msg = { type: 'call', id: id, method: method, payload: payload };
+        var sid = extra && typeof extra.submissionId === 'string' ? extra.submissionId.trim() : '';
+        if (sid) msg.submissionId = sid;
+        send(msg);
         window.setTimeout(function () {
           if (pending[id]) { delete pending[id]; reject(new Error('review 宿主没有回应 ' + method + '（超时）')); }
         }, 30000);
@@ -237,12 +240,12 @@
           }
           return assetCache[key];
         },
-        write: function (payload) { return call('write', payload); },
+        write: function (payload, opts) { return call('write', payload, opts); },
         command: function (payload) {
           if (capabilities.indexOf('command') < 0) return Promise.resolve({ ok: false, code: 'command_not_enabled', error: 'Host has no command capability' });
           return call('command', payload);
         },
-        draft: function (payload) {
+        draft: function (payload, opts) {
           if (capabilities.indexOf('draft') < 0) return Promise.reject(new Error('这个宿主没有声明 draft 能力'));
           return call('draft', payload);
         },
@@ -301,12 +304,18 @@
       });
     }
 
-    function post(path, body, structured) {
-      return fetch(base + '__review/' + path, {
+    function post(path, body, structured, extraHeaders, fetchOpts) {
+      var headers = { 'content-type': 'application/json' };
+      if (extraHeaders) {
+        Object.keys(extraHeaders).forEach(function (k) { headers[k] = extraHeaders[k]; });
+      }
+      var init = {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: headers,
         body: JSON.stringify(body || {})
-      }).then(function (response) {
+      };
+      if (fetchOpts && fetchOpts.keepalive) init.keepalive = true;
+      return fetch(base + '__review/' + path, init).then(function (response) {
         return response.json().then(function (value) {
           if (!response.ok || (!structured && value.ok === false)) throw new Error(value.error || ('本地审阅服务器返回 ' + response.status));
           return value;
@@ -362,14 +371,17 @@
         if (extra && extra.v) url += '?v=' + encodeURIComponent(String(extra.v));
         return Promise.resolve(url);
       },
-      write: function (payload) { return post('write', payload); },
+      write: function (payload, opts) {
+        var sid = opts && typeof opts.submissionId === 'string' ? opts.submissionId.trim() : '';
+        return post('write', payload, false, sid ? { 'X-Review-Submission-Id': sid } : null);
+      },
       command: function (payload) {
         if (capabilities.indexOf('command') < 0) return Promise.resolve({ ok: false, code: 'command_not_enabled', error: 'Host has no command capability' });
         return post('command', payload, true);
       },
-      draft: function (payload) {
+      draft: function (payload, opts) {
         if (capabilities.indexOf('draft') < 0) return Promise.reject(new Error('这个宿主没有声明 draft 能力'));
-        return post('draft', payload);
+        return post('draft', payload, false, null, opts && opts.keepalive ? { keepalive: true } : null);
       },
       draftRead: function () {
         if (capabilities.indexOf('draft') < 0) return Promise.reject(new Error('这个宿主没有声明 draft 能力'));
@@ -380,7 +392,11 @@
       wake: function (payload) { return post('wake', payload || {}); },
       upload: function (file, rel) {
         if (capabilities.indexOf('asset-upload') < 0) return Promise.reject(new Error('这个宿主没有声明 asset-upload 能力'));
-        return fetch(base + '__review/upload?rel=' + encodeURIComponent(rel), { method: 'POST', body: file })
+        return fetch(base + '__review/upload?rel=' + encodeURIComponent(rel), {
+          method: 'POST',
+          headers: { 'X-Review-Bridge': '1' },
+          body: file
+        })
           .then(function (response) {
             return response.json().then(function (value) {
               if (!response.ok || value.ok === false) throw new Error(value.error || ('上传失败 ' + response.status));
