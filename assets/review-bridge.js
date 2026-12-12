@@ -26,6 +26,11 @@
   var VERSION = '2.0.0';
   var DARK_ATTR = 'data-ds-dark-theme';
   var LIGHT_ATTR = 'data-ds-light-theme';
+  var STALE_HOST_CODE = 'STALE_HOST_RESTART_REQUIRED';
+  var DEFAULT_STALE_REASON = '审阅底座或工作台代码已更新，当前宿主仍运行旧版本；请先重启侧栏/宿主再编辑，以免修改无法生效';
+  var STALE_BANNER_ID = 'review-stale-host-banner';
+  var STALE_STYLE_ID = 'review-stale-host-style';
+  var STALE_BODY_ATTR = 'data-review-stale-host';
 
   function getDoc() {
     return window.document || (typeof document !== 'undefined' ? document : null);
@@ -98,12 +103,193 @@
     };
   }
 
-  function withThemeProperty(api, theme) {
+  function withThemeProperty(api, theme, stale) {
     Object.defineProperty(api, 'theme', {
       enumerable: true,
       get: function () { return theme.get(); }
     });
+    if (stale) {
+      Object.defineProperty(api, 'staleHost', {
+        enumerable: true,
+        get: function () { return stale.isActive(); }
+      });
+      Object.defineProperty(api, 'staleReason', {
+        enumerable: true,
+        get: function () { return stale.getReason(); }
+      });
+      Object.defineProperty(api, 'buildFingerprint', {
+        enumerable: true,
+        get: function () { return stale.snapshot(); }
+      });
+    }
     return api;
+  }
+
+  function normalizeReadOnlyCommands(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    var desc = raw.read_only_commands || raw.readOnlyCommands || raw;
+    if (!desc || typeof desc !== 'object' || Array.isArray(desc)) return null;
+    if (!Array.isArray(desc.keys) || !desc.keys.length || !Array.isArray(desc.values) || !desc.values.length) return null;
+    var keys = [];
+    for (var i = 0; i < desc.keys.length; i += 1) {
+      if (typeof desc.keys[i] !== 'string' || desc.keys[i] === '') return null;
+      keys.push(desc.keys[i]);
+    }
+    var allowed = Object.create(null);
+    for (var j = 0; j < desc.values.length; j += 1) {
+      if (typeof desc.values[j] !== 'string' || desc.values[j] === '') return null;
+      allowed[desc.values[j]] = 1;
+    }
+    return { keys: keys, allowed: allowed };
+  }
+
+  function isReadOnlyCommand(payload, rule) {
+    if (!rule || !payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+    var count = 0;
+    for (var i = 0; i < rule.keys.length; i += 1) {
+      var k = rule.keys[i];
+      if (Object.prototype.hasOwnProperty.call(payload, k) && payload[k] !== undefined) {
+        var v = payload[k];
+        if (typeof v !== 'string' || v === '' || !rule.allowed[v]) return false;
+        count += 1;
+      }
+    }
+    return count > 0;
+  }
+
+  function createStaleHostGuard(emit) {
+    var active = false;
+    var reason = '';
+    var loadedHash = '';
+    var diskHash = '';
+    var wiredReady = false;
+
+    function snapshot() {
+      return {
+        staleHost: active,
+        loadedBuildHash: loadedHash,
+        diskBuildHash: diskHash,
+        reason: reason
+      };
+    }
+
+    function renderBanner() {
+      if (!active) return;
+      var doc = getDoc();
+      if (!doc) return;
+      var body = doc.body;
+      if (!body) {
+        if (!wiredReady && typeof doc.addEventListener === 'function') {
+          wiredReady = true;
+          doc.addEventListener('DOMContentLoaded', function () {
+            if (active) renderBanner();
+          });
+        }
+        return;
+      }
+      if (typeof body.setAttribute === 'function') {
+        body.setAttribute(STALE_BODY_ATTR, 'true');
+      }
+      if (typeof doc.createElement !== 'function' || typeof body.appendChild !== 'function') return;
+
+      var existingStyle = typeof doc.getElementById === 'function' ? doc.getElementById(STALE_STYLE_ID) : null;
+      if (!existingStyle) {
+        var styleEl = doc.createElement('style');
+        if (typeof styleEl.setAttribute === 'function') styleEl.setAttribute('id', STALE_STYLE_ID);
+        else styleEl.id = STALE_STYLE_ID;
+        styleEl.textContent = [
+          '#' + STALE_BANNER_ID + ' {',
+          '  position: sticky; top: 0; left: 0; right: 0; z-index: 2147483646;',
+          '  width: 100%; box-sizing: border-box; flex: none;',
+          '  display: flex; align-items: center; justify-content: center; gap: 8px;',
+          '  padding: 9px 16px;',
+          '  background: #FEF8EC; color: #78350F;',
+          '  border-bottom: 1px solid #E9D5AA;',
+          '  font: 500 13px/1.5 "Source Han Sans SC", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;',
+          '  text-align: center; letter-spacing: 0.01em;',
+          '}',
+          'body[' + DARK_ATTR + '] #' + STALE_BANNER_ID + ' {',
+          '  background: #282015; color: #F8E7C9; border-bottom-color: #4F3C22;',
+          '}',
+          '@media (prefers-color-scheme: dark) {',
+          '  body:not([' + LIGHT_ATTR + ']) #' + STALE_BANNER_ID + ' {',
+          '    background: #282015; color: #F8E7C9; border-bottom-color: #4F3C22;',
+          '  }',
+          '}'
+        ].join('\n');
+        var styleHost = (doc.head && typeof doc.head.appendChild === 'function') ? doc.head : body;
+        styleHost.appendChild(styleEl);
+      }
+
+      var banner = typeof doc.getElementById === 'function' ? doc.getElementById(STALE_BANNER_ID) : null;
+      if (!banner) {
+        banner = doc.createElement('div');
+        if (typeof banner.setAttribute === 'function') {
+          banner.setAttribute('id', STALE_BANNER_ID);
+          banner.setAttribute('data-review-stale-banner', 'true');
+          banner.setAttribute('role', 'alert');
+          banner.setAttribute('aria-live', 'assertive');
+        } else {
+          banner.id = STALE_BANNER_ID;
+        }
+        if (typeof body.insertBefore === 'function' && body.firstChild) {
+          body.insertBefore(banner, body.firstChild);
+        } else {
+          body.appendChild(banner);
+        }
+      }
+      banner.textContent = reason || DEFAULT_STALE_REASON;
+    }
+
+    function observe(info) {
+      if (!info || typeof info !== 'object') return false;
+      if (typeof info.loadedBuildHash === 'string' && info.loadedBuildHash !== '') loadedHash = info.loadedBuildHash;
+      if (typeof info.diskBuildHash === 'string' && info.diskBuildHash !== '') diskHash = info.diskBuildHash;
+      var mismatch = (loadedHash !== '' && diskHash !== '' && loadedHash !== diskHash);
+      var flagged = info.staleHost === true || info.code === STALE_HOST_CODE || mismatch;
+      if (!flagged) return false;
+      var nextReason = (typeof info.staleReason === 'string' && info.staleReason !== '')
+        ? info.staleReason
+        : ((typeof info.error === 'string' && info.code === STALE_HOST_CODE && info.error !== '')
+          ? info.error
+          : (reason || DEFAULT_STALE_REASON));
+      var wasActive = active;
+      active = true;
+      reason = nextReason;
+      renderBanner();
+      if (!wasActive && typeof emit === 'function') emit('stale', snapshot());
+      return true;
+    }
+
+    function makeError() {
+      var err = new Error(reason || DEFAULT_STALE_REASON);
+      err.code = STALE_HOST_CODE;
+      err.staleHost = true;
+      err.loadedBuildHash = loadedHash;
+      err.diskBuildHash = diskHash;
+      return err;
+    }
+
+    function makeCommandReceipt() {
+      return {
+        ok: false,
+        code: STALE_HOST_CODE,
+        staleHost: true,
+        loadedBuildHash: loadedHash,
+        diskBuildHash: diskHash,
+        error: reason || DEFAULT_STALE_REASON
+      };
+    }
+
+    return {
+      isActive: function () { return active; },
+      getReason: function () { return reason; },
+      snapshot: snapshot,
+      observe: observe,
+      renderBanner: renderBanner,
+      makeError: makeError,
+      makeCommandReceipt: makeCommandReceipt
+    };
   }
 
   function nonce() {
@@ -130,6 +316,7 @@
     var hostAssetBase = './';
     var surfaceInfo = null;
     var capabilities = [];
+    var readOnlyRule = normalizeReadOnlyCommands(options && (options.readOnlyCommands || options.read_only_commands));
     var assetCache = {};
     var settled = null;
     var theme = createThemeSync(options);
@@ -138,10 +325,12 @@
     function emit(event, payload) {
       // baseline 是"一次性、但可能早于页面订阅"的事件 —— 做成粘性：晚订阅的也补发
       if (event === 'baseline') sticky.baseline = payload;
+      if (event === 'stale') sticky.stale = payload;
       (listeners[event] || []).forEach(function (fn) {
         try { fn(payload); } catch (error) { if (window.console) console.error('[review-bridge]', error); }
       });
     }
+    var stale = createStaleHostGuard(emit);
 
     function send(message) {
       // targetOrigin 必须是 '*'：不透明源里拿不到父窗口的源，传具体值会直接 SyntaxError
@@ -172,11 +361,13 @@
         hostAssetBase = data.assetBase || './';
         surfaceInfo = data.surface || null;
         capabilities = data.capabilities || [];
+        readOnlyRule = normalizeReadOnlyCommands(data.readOnlyCommands || data.read_only_commands) || readOnlyRule;
         if (data.theme === 'dark' || data.theme === 'light') {
           theme.set(data.theme);
         }
+        stale.observe(data);
         if (settled) settled();
-        emit('ready', { host: data.host || null, surface: surfaceInfo, theme: theme.get() });
+        emit('ready', { host: data.host || null, surface: surfaceInfo, theme: theme.get(), staleHost: stale.isActive() });
         return;
       }
       if (data.nonce !== myNonce) return;
@@ -184,8 +375,19 @@
         var slot = pending[data.id];
         if (!slot) return;
         delete pending[data.id];
-        if (data.ok) slot.resolve(data.value);
-        else slot.reject(new Error(data.error || 'review 宿主拒绝了这次调用'));
+        if (data.ok) {
+          stale.observe(data.value);
+          slot.resolve(data.value);
+        } else if (data.code === STALE_HOST_CODE || data.staleHost === true || (typeof data.error === 'string' && data.error.indexOf('当前宿主仍运行旧版本') >= 0)) {
+          stale.observe({ code: STALE_HOST_CODE, staleHost: true, error: data.error, loadedBuildHash: data.loadedBuildHash, diskBuildHash: data.diskBuildHash });
+          slot.reject(stale.makeError());
+        } else {
+          slot.reject(new Error(data.error || 'review 宿主拒绝了这次调用'));
+        }
+        return;
+      }
+      if (data.type === 'review/stale') {
+        stale.observe(data.payload || data);
         return;
       }
       if (data.type === 'review/theme') {
@@ -240,13 +442,21 @@
           }
           return assetCache[key];
         },
-        write: function (payload, opts) { return call('write', payload, opts); },
+        write: function (payload, opts) {
+          if (stale.isActive()) { stale.renderBanner(); return Promise.reject(stale.makeError()); }
+          return call('write', payload, opts);
+        },
         command: function (payload) {
           if (capabilities.indexOf('command') < 0) return Promise.resolve({ ok: false, code: 'command_not_enabled', error: 'Host has no command capability' });
+          if (stale.isActive() && !isReadOnlyCommand(payload, readOnlyRule)) {
+            stale.renderBanner();
+            return Promise.resolve(stale.makeCommandReceipt());
+          }
           return call('command', payload);
         },
         draft: function (payload, opts) {
           if (capabilities.indexOf('draft') < 0) return Promise.reject(new Error('这个宿主没有声明 draft 能力'));
+          if (stale.isActive()) { stale.renderBanner(); return Promise.reject(stale.makeError()); }
           return call('draft', payload);
         },
         // 读回草稿：刷新、切标签、产物被重新生成之后，未提交的批注还能回到页面上。
@@ -254,9 +464,13 @@
           if (capabilities.indexOf('draft') < 0) return Promise.reject(new Error('这个宿主没有声明 draft 能力'));
           return call('draftRead');
         },
-        wake: function (payload) { return call('wake', payload || {}); },
+        wake: function (payload) {
+          if (stale.isActive()) { stale.renderBanner(); return Promise.reject(stale.makeError()); }
+          return call('wake', payload || {});
+        },
         upload: function (file, rel) {
           if (capabilities.indexOf('asset-upload') < 0) return Promise.reject(new Error('这个宿主没有声明 asset-upload 能力'));
+          if (stale.isActive()) { stale.renderBanner(); return Promise.reject(stale.makeError()); }
           return file.arrayBuffer().then(function (bytes) {
             return call('upload', { rel: rel, name: file.name || '', bytes: bytes });
           });
@@ -275,9 +489,12 @@
           if (event === 'baseline' && sticky.baseline) {
             try { handler(sticky.baseline); } catch (error) { if (window.console) console.error('[review-bridge]', error); }
           }
+          if (event === 'stale' && sticky.stale) {
+            try { handler(sticky.stale); } catch (error) { if (window.console) console.error('[review-bridge]', error); }
+          }
           return function () { listeners[event] = (listeners[event] || []).filter(function (f) { return f !== handler; }); };
         }
-      }, theme);
+      }, theme, stale);
     });
   }
 
@@ -287,6 +504,7 @@
     var listeners = {};
     var assetCache = {};
     var capabilities = (options && options.capabilities) || [];
+    var readOnlyRule = normalizeReadOnlyCommands(options && (options.readOnlyCommands || options.read_only_commands));
     var theme = createThemeSync(options);
     // 契约里页面的 `rel` 相对 `dir`，而**页面自己那一层不一定就是 dir**（第二家 video-craft
     // 的页面在 `<project>/review/` 下，dir 是项目根 → './' 会指向 /review/，与插件侧不一致）。
@@ -299,10 +517,12 @@
     var sticky = {};
     function emit(event, payload) {
       if (event === 'baseline') sticky.baseline = payload;
+      if (event === 'stale') sticky.stale = payload;
       (listeners[event] || []).forEach(function (fn) {
         try { fn(payload); } catch (error) { if (window.console) console.error('[review-bridge]', error); }
       });
     }
+    var stale = createStaleHostGuard(emit);
 
     function post(path, body, structured, extraHeaders, fetchOpts) {
       var headers = { 'content-type': 'application/json' };
@@ -317,7 +537,14 @@
       if (fetchOpts && fetchOpts.keepalive) init.keepalive = true;
       return fetch(base + '__review/' + path, init).then(function (response) {
         return response.json().then(function (value) {
-          if (!response.ok || (!structured && value.ok === false)) throw new Error(value.error || ('本地审阅服务器返回 ' + response.status));
+          stale.observe(value);
+          if (structured && value && (value.code === STALE_HOST_CODE || value.staleHost === true) && value.ok === false) {
+            return value;
+          }
+          if (!response.ok || (!structured && value.ok === false)) {
+            if (value && (value.code === STALE_HOST_CODE || value.staleHost === true)) throw stale.makeError();
+            throw new Error(value.error || ('本地审阅服务器返回 ' + response.status));
+          }
           return value;
         });
       });
@@ -330,6 +557,7 @@
       fetch(base + '__review/version', { cache: 'no-store' })
         .then(function (r) { return r.json(); })
         .then(function (value) {
+          stale.observe(value);
           if (lastToken === null) { lastToken = value.token; emit('baseline', { token: value.token }); return; }
           if (value.token !== lastToken) { lastToken = value.token; emit('changed', { units: null }); }
         })
@@ -357,7 +585,11 @@
     // upload() 走闭包所以能用，属性却是空的（实测抓到过）。
     var capabilitiesReady = fetch(base + '__review/capabilities', { cache: 'no-store' })
       .then(function (r) { return r.json(); })
-      .then(function (value) { capabilities = value.capabilities || []; })
+      .then(function (value) {
+        capabilities = value.capabilities || [];
+        readOnlyRule = normalizeReadOnlyCommands(value.readOnlyCommands || value.read_only_commands) || readOnlyRule;
+        stale.observe(value);
+      })
       .catch(function () { /* 拿不到就当作不支持 */ });
 
     return capabilitiesReady.then(function () { return withThemeProperty({
@@ -372,15 +604,21 @@
         return Promise.resolve(url);
       },
       write: function (payload, opts) {
+        if (stale.isActive()) { stale.renderBanner(); return Promise.reject(stale.makeError()); }
         var sid = opts && typeof opts.submissionId === 'string' ? opts.submissionId.trim() : '';
         return post('write', payload, false, sid ? { 'X-Review-Submission-Id': sid } : null);
       },
       command: function (payload) {
         if (capabilities.indexOf('command') < 0) return Promise.resolve({ ok: false, code: 'command_not_enabled', error: 'Host has no command capability' });
+        if (stale.isActive() && !isReadOnlyCommand(payload, readOnlyRule)) {
+          stale.renderBanner();
+          return Promise.resolve(stale.makeCommandReceipt());
+        }
         return post('command', payload, true);
       },
       draft: function (payload, opts) {
         if (capabilities.indexOf('draft') < 0) return Promise.reject(new Error('这个宿主没有声明 draft 能力'));
+        if (stale.isActive()) { stale.renderBanner(); return Promise.reject(stale.makeError()); }
         return post('draft', payload, false, null, opts && opts.keepalive ? { keepalive: true } : null);
       },
       draftRead: function () {
@@ -389,9 +627,13 @@
           .then(function (response) { return response.ok ? response.json() : { draft: null }; })
           .catch(function () { return { draft: null }; });
       },
-      wake: function (payload) { return post('wake', payload || {}); },
+      wake: function (payload) {
+        if (stale.isActive()) { stale.renderBanner(); return Promise.reject(stale.makeError()); }
+        return post('wake', payload || {});
+      },
       upload: function (file, rel) {
         if (capabilities.indexOf('asset-upload') < 0) return Promise.reject(new Error('这个宿主没有声明 asset-upload 能力'));
+        if (stale.isActive()) { stale.renderBanner(); return Promise.reject(stale.makeError()); }
         return fetch(base + '__review/upload?rel=' + encodeURIComponent(rel), {
           method: 'POST',
           headers: { 'X-Review-Bridge': '1' },
@@ -399,7 +641,11 @@
         })
           .then(function (response) {
             return response.json().then(function (value) {
-              if (!response.ok || value.ok === false) throw new Error(value.error || ('上传失败 ' + response.status));
+              stale.observe(value);
+              if (!response.ok || value.ok === false) {
+                if (value && (value.code === STALE_HOST_CODE || value.staleHost === true)) throw stale.makeError();
+                throw new Error(value.error || ('上传失败 ' + response.status));
+              }
               return value;
             });
           });
@@ -424,9 +670,12 @@
         if (event === 'baseline' && sticky.baseline) {
           try { handler(sticky.baseline); } catch (error) { if (window.console) console.error('[review-bridge]', error); }
         }
+        if (event === 'stale' && sticky.stale) {
+          try { handler(sticky.stale); } catch (error) { if (window.console) console.error('[review-bridge]', error); }
+        }
         return function () { listeners[event] = (listeners[event] || []).filter(function (f) { return f !== handler; }); };
       }
-    }, theme); });
+    }, theme, stale); });
   }
 
   window.ReviewBridge = { connect: connect, VERSION: VERSION };

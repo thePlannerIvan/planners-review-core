@@ -18,9 +18,16 @@ import { readdir, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { dirname, extname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { commandEnabled, runBrowserCommand, shutdownWorkers } from './lib/review-command.mjs';
+import {
+  checkCommandBuildFingerprint,
+  commandEnabled,
+  resolveReadOnlyCommands,
+  runBrowserCommand,
+  shutdownWorkers,
+} from './lib/review-command.mjs';
 import {
   MIME,
+  STALE_HOST_CODE,
   admitWriteSync as admitWrite,
   atomicWriteSync as atomicWrite,
   canReadSync as canRead,
@@ -30,6 +37,7 @@ import {
   landingOfSync as landingOf,
   pathsCollideSync as pathsCollide,
   readRawLimited,
+  staleHostFailure,
   statusForReason,
 } from './lib/review-seam-core.mjs';
 import {
@@ -167,6 +175,9 @@ const HOST_CAPABILITIES = ['asset-upload', 'draft', ...(commandEnabled(doc) ? ['
 /** surface 声明它**要**什么（可省，默认什么都不要）。 */
 const DECLARED_CAPABILITIES = Array.isArray(doc.capabilities) ? doc.capabilities : [];
 const EFFECTIVE_CAPABILITIES = HOST_CAPABILITIES.filter((c) => DECLARED_CAPABILITIES.includes(c));
+const hostBuildStatus = () => checkCommandBuildFingerprint(doc);
+// Pin active core & discovered command-backend build fingerprints at host startup.
+hostBuildStatus();
 
 const WATCH = (Array.isArray(doc.watch) ? doc.watch : []).map((rel) => resolve(surfaceDir, rel));
 
@@ -390,10 +401,24 @@ const server = createServer(async (req, res) => {
       if (pathname === '/__review/command') {
         if (!guardLocalMutation(req, res, 'json')) return;
         try {
-          return json(res, 200, await runBrowserCommand(COMMAND_SURFACE, JSON.parse(await readBody(req))));
+          const receipt = await runBrowserCommand(COMMAND_SURFACE, JSON.parse(await readBody(req)));
+          return json(res, receipt?.code === STALE_HOST_CODE ? 409 : 200, receipt);
         } catch (error) { return json(res, 400, { ok: false, code: 'command_request', error: error.message }); }
       }
-      if (pathname === '/__review/version') return json(res, 200, { token: await versionToken() });
+      if (pathname === '/__review/version') {
+        const build = hostBuildStatus();
+        return json(res, 200, {
+          token: await versionToken(),
+          staleHost: build.staleHost,
+          ...(build.staleHost
+            ? {
+              staleReason: build.staleReason,
+              loadedBuildHash: build.loadedBuildHash,
+              diskBuildHash: build.diskBuildHash,
+            }
+            : {}),
+        });
+      }
       if (pathname === '/__review/shutdown') {
         if (!guardLocalMutation(req, res, 'shutdown')) return;
         json(res, 200, { ok: true });
@@ -402,6 +427,11 @@ const server = createServer(async (req, res) => {
       if (pathname === '/__review/write') {
         if (!guardLocalMutation(req, res, 'json')) return;
         if (FEEDBACK === null) return json(res, 409, { ok: false, error: '这个面没有 feedback 文件（surface 里没写 feedback）' });
+        const build = hostBuildStatus();
+        if (build.staleHost) {
+          req.resume?.();
+          return json(res, 409, staleHostFailure(build));
+        }
         const admitted = admitWrite(PROJECT_ROOT_LEXICAL, FEEDBACK, 'feedback');
         if (!admitted.ok) return json(res, admitted.status, { ok: false, error: admitted.error });
         try {
@@ -447,6 +477,11 @@ const server = createServer(async (req, res) => {
         }
         if (!guardLocalMutation(req, res, 'json')) return;
         if (DRAFT === null) return json(res, 409, { ok: false, error: '这个面没有 draft 文件（surface 里没写 draft）' });
+        const build = hostBuildStatus();
+        if (build.staleHost) {
+          req.resume?.();
+          return json(res, 409, staleHostFailure(build));
+        }
         const admitted = admitWrite(PROJECT_ROOT_LEXICAL, DRAFT, 'draft');
         if (!admitted.ok) return json(res, admitted.status, { ok: false, error: admitted.error });
         if (FEEDBACK !== null && pathsCollide(PROJECT_ROOT_LEXICAL, DRAFT, FEEDBACK)) {
@@ -460,9 +495,16 @@ const server = createServer(async (req, res) => {
       }
       if (pathname === '/__review/capabilities') {
         // `capabilities` 的含义是「**这个面现在真正能用的**」= 宿主支持 ∩ surface 声明。
+        const build = hostBuildStatus();
+        const readOnlyCommands = EFFECTIVE_CAPABILITIES.includes('command') ? resolveReadOnlyCommands(doc) : null;
         return json(res, 200, {
           capabilities: EFFECTIVE_CAPABILITIES,
+          ...(readOnlyCommands ? { readOnlyCommands } : {}),
           waiter_online: readWaiterStatus(surfacePath, { waiterFile: WAITER_FILE }).online,
+          staleHost: build.staleHost,
+          loadedBuildHash: build.loadedBuildHash,
+          diskBuildHash: build.diskBuildHash,
+          ...(build.staleHost ? { staleReason: build.staleReason } : {}),
         });
       }
       if (pathname === '/__review/bridge.js') {
@@ -474,6 +516,11 @@ const server = createServer(async (req, res) => {
         if (!guardLocalMutation(req, res, 'upload')) return;
         if (!EFFECTIVE_CAPABILITIES.includes('asset-upload')) {
           return json(res, 403, { ok: false, error: '这个 surface 没有声明 asset-upload 能力，拒绝上传' });
+        }
+        const build = hostBuildStatus();
+        if (build.staleHost) {
+          req.resume?.();
+          return json(res, 409, staleHostFailure(build));
         }
         const rel = new URL(url, 'http://127.0.0.1').searchParams.get('rel') || '';
         if (!rel) return json(res, 400, { ok: false, error: '缺少 rel' });
@@ -506,6 +553,11 @@ const server = createServer(async (req, res) => {
       }
       if (pathname === '/__review/wake') {
         if (!guardLocalMutation(req, res, 'json')) return;
+        const build = hostBuildStatus();
+        if (build.staleHost) {
+          req.resume?.();
+          return json(res, 409, staleHostFailure(build));
+        }
         const wakeAdmitted = admitWrite(PROJECT_ROOT_LEXICAL, WAKE_LOG, 'wake-log');
         if (!wakeAdmitted.ok) return json(res, wakeAdmitted.status, { ok: false, error: wakeAdmitted.error });
         try {

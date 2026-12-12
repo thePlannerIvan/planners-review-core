@@ -5,8 +5,22 @@ import { realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  createBuildFingerprintTracker,
+  isReadOnlyCommandPayload,
+  staleHostFailure,
+} from './review-seam-core.mjs';
 
 const CORE_DIR = fileURLToPath(new URL('../../', import.meta.url));
+const coreBuildTracker = createBuildFingerprintTracker();
+coreBuildTracker.pinFiles([
+  join(CORE_DIR, 'scripts', 'lib', 'review-seam-core.mjs'),
+  join(CORE_DIR, 'scripts', 'lib', 'review-command.mjs'),
+  join(CORE_DIR, 'scripts', 'review-host.mjs'),
+  join(CORE_DIR, 'scripts', 'validate-surface.mjs'),
+  join(CORE_DIR, 'scripts', 'serve-review.mjs'),
+]);
+const pinnedBackendScopes = new Set();
 const OVERRIDES = ['root', 'project_root', 'projectRoot', 'executable', 'script', 'processor', 'python', 'argv', 'cwd', 'command_backend'];
 const MANIFEST_NAME = 'review-backend.json';
 const MANIFEST_CONTRACT = 'review-backend/1';
@@ -125,6 +139,22 @@ function loadBackendManifestWithMeta(skillDir) {
   if (raw.worker_stdio !== undefined && typeof raw.worker_stdio !== 'boolean') {
     return null;
   }
+  let readOnlyCommands = null;
+  if (raw.read_only_commands !== undefined) {
+    if (!isPlainObject(raw.read_only_commands)) return null;
+    const { keys, values } = raw.read_only_commands;
+    if (
+      !Array.isArray(keys)
+      || keys.length === 0
+      || !keys.every((k) => typeof k === 'string' && k.length > 0)
+      || !Array.isArray(values)
+      || values.length === 0
+      || !values.every((v) => typeof v === 'string' && v.length > 0)
+    ) {
+      return null;
+    }
+    readOnlyCommands = { keys: [...keys], values: [...values] };
+  }
 
   let realEntry;
   let entryStat;
@@ -143,9 +173,11 @@ function loadBackendManifestWithMeta(skillDir) {
     backend_id: raw.backend_id,
     runner: raw.runner,
     entry: realEntry,
+    manifestPath: realManifest,
     skillDir: realSkillDir,
     args: raw.args ?? [],
     modelOnlyRoutes: new Set(raw.model_only_routes ?? []),
+    read_only_commands: readOnlyCommands,
     maxInputBytes: raw.max_input_bytes ?? DEFAULT_MAX_INPUT_BYTES,
     workerStdio: raw.worker_stdio === true,
   };
@@ -229,6 +261,48 @@ export function commandEnabled(data) {
   if (!Array.isArray(data?.capabilities) || !data.capabilities.includes('command')) return false;
   if (typeof data?.command_backend !== 'string' || !BACKEND_ID_RE.test(data.command_backend)) return false;
   return resolveBackendManifest(data.command_backend) !== null;
+}
+
+export function resolveReadOnlyCommands(data) {
+  if (!Array.isArray(data?.capabilities) || !data.capabilities.includes('command')) return null;
+  if (typeof data?.command_backend !== 'string' || !BACKEND_ID_RE.test(data.command_backend)) return null;
+  const manifest = resolveBackendManifest(data.command_backend);
+  return manifest?.read_only_commands ?? null;
+}
+
+export function checkCommandBuildFingerprint(data) {
+  const backendScopes = [];
+  if (
+    Array.isArray(data?.capabilities)
+    && data.capabilities.includes('command')
+    && typeof data?.command_backend === 'string'
+    && BACKEND_ID_RE.test(data.command_backend)
+  ) {
+    const backendId = data.command_backend;
+    const roots = trustedSkillRoots(false);
+    const scopeKey = `${backendId}\0${roots.join('\0')}`;
+    if (!pinnedBackendScopes.has(scopeKey)) {
+      const manifest = resolveBackendManifest(backendId);
+      if (manifest?.manifestPath && manifest?.entry) {
+        coreBuildTracker.pinBackend(scopeKey, {
+          manifestPath: manifest.manifestPath,
+          entryPath: manifest.entry,
+        });
+        pinnedBackendScopes.add(scopeKey);
+      }
+    }
+    if (pinnedBackendScopes.has(scopeKey)) {
+      backendScopes.push(scopeKey);
+    }
+  }
+  return coreBuildTracker.check({
+    backendScopes,
+    resolveCurrentBackend: (scopeKey) => {
+      const backendId = scopeKey.split('\0', 1)[0];
+      const manifest = resolveBackendManifest(backendId);
+      return manifest ? { manifestPath: manifest.manifestPath, entryPath: manifest.entry } : null;
+    },
+  });
 }
 
 function isValidReceipt(value) {
@@ -806,14 +880,19 @@ export async function runBrowserCommand(surface, payload, options = {}) {
   const body = hasBody ? payload.body : undefined;
   if (hasBody && !isPlainObject(body)) return failure('command_shape', 'Command body must be a JSON object');
 
-  const hasRoute = Object.hasOwn(payload, 'route') && payload.route !== undefined;
-  const hasOp = Object.hasOwn(payload, 'op') && payload.op !== undefined;
-  if ((hasRoute && (typeof payload.route !== 'string' || !payload.route))
-      || (hasOp && (typeof payload.op !== 'string' || !payload.op))
-      || (!hasRoute && !hasOp)) {
+  const actionKeys = [...new Set(['route', 'op', ...(manifest.read_only_commands?.keys ?? [])])];
+  const actions = [];
+  for (const key of actionKeys) {
+    if (Object.hasOwn(payload, key) && payload[key] !== undefined) {
+      if (typeof payload[key] !== 'string' || !payload[key]) {
+        return failure('command_shape', 'Command must specify a non-empty route or op');
+      }
+      actions.push(payload[key]);
+    }
+  }
+  if (actions.length === 0) {
     return failure('command_shape', 'Command must specify a non-empty route or op');
   }
-  const actions = [...(hasRoute ? [payload.route] : []), ...(hasOp ? [payload.op] : [])];
   const blockedAction = actions.find((name) => manifest.modelOnlyRoutes.has(name));
   if (blockedAction) {
     return failure('command_operation', `Browser commands cannot execute model-only route "${blockedAction}"`);
@@ -838,9 +917,25 @@ export async function runBrowserCommand(surface, payload, options = {}) {
         || (dir !== root && !dir.startsWith(root + sep))) throw new Error();
   } catch { return failure('command_project_root', 'Surface project_root/dir must resolve to contained absolute directories'); }
 
-  if (manifest.workerStdio) {
-    return runWorkerCommand(manifest, surface, root, dir, payload, options);
+  const buildStatus = checkCommandBuildFingerprint(surface.data);
+  if (buildStatus.staleHost && !isReadOnlyCommandPayload(payload, manifest)) {
+    return staleHostFailure(buildStatus);
   }
-  const { bin, spawnArgs, env } = buildManifestSpawn(manifest, surface, root, dir);
-  return invoke(bin, spawnArgs, input, { runner: manifest.runner, env });
+
+  const receipt = manifest.workerStdio
+    ? await runWorkerCommand(manifest, surface, root, dir, payload, options)
+    : await (() => {
+      const { bin, spawnArgs, env } = buildManifestSpawn(manifest, surface, root, dir);
+      return invoke(bin, spawnArgs, input, { runner: manifest.runner, env });
+    })();
+  if (buildStatus.staleHost && receipt && receipt.ok === true) {
+    return {
+      ...receipt,
+      staleHost: true,
+      staleReason: buildStatus.staleReason,
+      loadedBuildHash: buildStatus.loadedBuildHash,
+      diskBuildHash: buildStatus.diskBuildHash,
+    };
+  }
+  return receipt;
 }

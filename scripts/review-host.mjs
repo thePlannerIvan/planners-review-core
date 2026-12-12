@@ -634,6 +634,31 @@ export function launchBrowser(url) {
   }
 }
 
+async function queryHostBuildStatus(url, timeoutMs = 3000) {
+  try {
+    const origin = new URL(url).origin;
+    const response = await fetch(`${origin}/__review/capabilities`, {
+      cache: 'no-store',
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!response.ok) return null;
+    const body = await response.json();
+    if (!body || typeof body !== 'object') return null;
+    const staleHost = body.staleHost === true;
+    const out = {
+      staleHost,
+      loadedBuildHash: typeof body.loadedBuildHash === 'string' ? body.loadedBuildHash : '',
+      diskBuildHash: typeof body.diskBuildHash === 'string' ? body.diskBuildHash : '',
+    };
+    if (staleHost && typeof body.staleReason === 'string' && body.staleReason !== '') {
+      out.staleReason = body.staleReason;
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * surface 合规、宿主活着就复用，死了/没有就现在起一个，然后（默认）**把浏览器打开**。
  * `openBrowser=false` 走 `--no-open`：测试与无头环境必须能关掉；无图形界面或启动器缺失时平稳降级返回 `opened: false` 与 URL。
@@ -645,8 +670,17 @@ export async function openReview(surface, port = 0, openBrowser = true) {
   const live = await hostAlive(paths.surface);
   const started = live === null;
   const state = started ? await startHost(paths.surface, port) : live;
+  const build = await queryHostBuildStatus(state.url);
   const opened = openBrowser ? launchBrowser(state.url) : false;
-  return { ...state, started, reused: !started, opened, surface: String(paths.surface), path: state.url };
+  return {
+    ...state,
+    started,
+    reused: !started,
+    opened,
+    surface: String(paths.surface),
+    path: state.url,
+    ...(build ?? {}),
+  };
 }
 
 /* ------------------------------------------------------------------ 监听租约与后台 wait */

@@ -17,7 +17,7 @@ review-bridge.js ──┘
 | 模块 | 职责定位 | 唯一真源内容 | 对外接口 | 明确边界 |
 |---|---|---|---|---|
 | `contracts/review-surface.schema.json` | 审阅面契约 | `review-surface/2.0.0` 字段与语义 | 由校验门禁与双宿主读取 | 不表达业务审阅语义（页、章、版本、决定含义） |
-| `scripts/lib/review-seam-core.mjs` | 双宿主共享接缝内核（唯一真源） | 路径包含性门禁（含悬空/循环目录软链拦截、禁止目录与根目录落点）、HTML 注入点替换、原子写盘、MIME 映射表与限流读体 | 由本地宿主与校验门禁直接导入；字节一致镜像至 `dsh-review-dock/lib/seam-core.js` 并受双仓 SHA-256 零漂移守卫校验 | 零第三方与相对路径依赖，仅用 Node 内置模块 |
+| `scripts/lib/review-seam-core.mjs` | 双宿主共享接缝内核（唯一真源） | 路径包含性门禁（含悬空/循环目录软链拦截、禁止目录与根目录落点）、HTML 注入点替换、原子写盘、MIME 映射表、限流读体与宿主模块构建指纹追踪器 | 由本地宿主与校验门禁直接导入；字节一致镜像至 `dsh-review-dock/lib/seam-core.js` 并受双仓 SHA-256 零漂移守卫校验 | 零第三方与相对路径依赖，仅用 Node 内置模块 |
 | `scripts/validate-surface.mjs` | 校验门禁 | 契约结构、路径包含性与注入点形态校验 | CLI 输出 JSON，并导出纯函数 `validateSurfaceFile` 供同进程直接调用（非零退出即阻断） | 不评价业务审阅设计 |
 | `assets/annotate/annotate.js` | 网页批注脚本（单文件 Shadow DOM） | 四类批注采集（含正文直改自动草稿）、`pagehide` 保活冲刷、无版本号内容指纹守卫、编辑批次 `submissionId` 与 `artifact-annotations/1` | 由宿主在 `annotate: true` 时内联（规范见 [annotate.md](annotate.md)） | 不直接写盘或唤醒，全部通过通信桥收发 |
 | `assets/review-bridge.js` | 统一通信桥 | `postMessage` / `fetch` 双传输、文件、资产、命令、外层信封 `submissionId`、保活草稿、唤醒与主题同步 | `window.ReviewBridge.connect()`（由宿主注入） | 不解释反馈结构或页面版本 |
@@ -68,6 +68,7 @@ review-bridge.js ──┘
 - **流式 `Range` 与异常隔离（`serve-review.mjs`）**：非 HTML 资源先 `statSync`，对 0 字节文件与 `HEAD` 请求不建流，对 `GET` 与 `Range` 统一使用 `createReadStream` 等待 `'open'` 事件后再发响应头（首字节前读盘失败返回 500），监听连接关闭立即销毁流并静默处理正常断连（`EPIPE` / `ECONNRESET` / `ERR_STREAM_PREMATURE_CLOSE`）；请求处理外层统一捕获畸形 URI（回 400）与未捕获异常；静态桥与批注脚本文本按 `mtime`/`size` 缓存，版本令牌轮询跳过自身状态文件并带防重入门闩。
 - **防云盘节点替换的日志追加（`review-host.mjs`）**：通过 `--log <path>` 传入日志路径，诊断与退出线索每次按路径重新打开并以 `appendFileSync` 写入纯文本时间戳行，防止云盘同步替换文件 inode 后旧句柄日志丢失，且不输出单行合法 JSON 以保持启动自证解析契约；后台 `wait` 同时追踪 `wake-log.jsonl` 的 inode 与偏移，日志被截断或换 inode 后自动从头恢复扫描。
 - **内联包注入点自洁**：所有会被宿主内联进 HTML 的脚本（`review-bridge.js`、`annotate.js` 等），其源码与注释中不得出现自身注入点字面量（如双花括号占位文本），以免内联后触发「占位符残留」检查误报。
+- **宿主模块构建指纹握手与过期写盘阻断**：双宿主在进程首次加载接缝内核与`命令后端（Command Backend）`入口及模块文件时固定内存 `loadedBuildHash`，并在打开审阅面（`review_open` / `review.surface` / `capabilities` 握手与轮询）及分发写操作时以文件 `(mtimeMs, ctimeMs, size, ino)` 零延迟快路径核对磁盘实时 `diskBuildHash`；一旦检测到内存运行旧模块，握手标记 `staleHost: true`，通信桥立即在页面顶部展示醒目中文重启横幅，全部写入口（`write`、写入 `draft`、`upload`、`wake` 与写类 `command`）统一以 HTTP `409`（`STALE_HOST_RESTART_REQUIRED`）阻断假保存。
 - **双零漂移守卫**：`scripts/lib/review-seam-core.mjs` 与 `dsh-review-dock/lib/seam-core.js` 受双仓 SHA-256 逐字节零漂移测试守卫；`annotate.js` 的 Shadow DOM 令牌以 `assets/workbench-tokens.css` 为唯一真源，通过 `scripts/sync-annotate-tokens.mjs --check` 守卫零漂移（旧版过渡兼容层已按 ADR-0002 正式退役）。
 
 ## 五、变更影响矩阵
