@@ -17,7 +17,6 @@ import {
 import { readdir, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { dirname, extname, isAbsolute, join, resolve, sep } from 'node:path';
-import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { commandEnabled, runBrowserCommand, shutdownWorkers } from './lib/review-command.mjs';
 import {
@@ -26,7 +25,6 @@ import {
   atomicWriteSync as atomicWrite,
   canReadSync as canRead,
   canWriteSync as canWrite,
-  injectBlock,
   inside,
   landingOf as landingOfAsync,
   landingOfSync as landingOf,
@@ -34,7 +32,15 @@ import {
   readRawLimited,
   statusForReason,
 } from './lib/review-seam-core.mjs';
-import { HOST_LOG_NAME, HOST_STATE_NAME, WAITER_STATE_NAME, WAKE_LOG_NAME, readWaiterStatus } from './review-host.mjs';
+import {
+  HOST_LOG_NAME,
+  HOST_STATE_NAME,
+  WAITER_STATE_NAME,
+  WAKE_LOG_NAME,
+  launchBrowser,
+  readWaiterStatus,
+  renderLocalHtmlBytes,
+} from './review-host.mjs';
 import { validateSurfaceFile } from './validate-surface.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -108,7 +114,6 @@ const SURFACE_DIR_REAL = realpathSync(surfaceDir);
 const HOST_STATE_FILE = join(surfaceDir, HOST_STATE_NAME);
 const HOST_LOG_FILE = join(surfaceDir, HOST_LOG_NAME);
 const BRIDGE_ASSET_PATH = join(HERE, '..', 'assets', 'review-bridge.js');
-const ANNOTATE_ASSET_PATH = join(HERE, '..', 'assets', 'annotate', 'annotate.js');
 const idleMs = Number(flag('--idle-hours', 4)) * 60 * 60 * 1000;
 
 const assetCache = new Map();
@@ -557,13 +562,7 @@ const server = createServer(async (req, res) => {
     if (type.startsWith('text/html')) {
       // 桥由宿主注入：页面里那个注入点在这一步被换掉
       // 注入了桥的 HTML 不认 Range：字节偏移对应的是磁盘上那一份，切一半会把注入点切坏。
-      const block = '<script>window.__REVIEW_BASE__="/"</script>\n<script src="/__review/bridge.js"></script>';
-      let html = injectBlock(readFileSync(target, 'utf8'), '{{REVIEW_BRIDGE}}', block);
-      if (ANNOTATE) {
-        const annotateSource = readCachedAsset(ANNOTATE_ASSET_PATH, (src) => src.replaceAll('</script', '<\\/script'));
-        html = injectBlock(html, '{{REVIEW_ANNOTATE}}', '<script>\n' + annotateSource + '\n</script>');
-      }
-      const bytes = Buffer.from(html, 'utf8');
+      const bytes = renderLocalHtmlBytes(readFileSync(target, 'utf8'), { annotate: ANNOTATE });
       res.writeHead(200, {
         'content-type': type,
         'content-length': bytes.length,
@@ -670,12 +669,7 @@ const portArg = Number(flag('--port', 0));
 server.listen(portArg, '127.0.0.1', () => {
   const actual = server.address().port;
   const url = `http://127.0.0.1:${actual}/${ENTRY}`;
-  let opened = false;
-  if (!argv.includes('--no-open')) {
-    const cmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'cmd' : 'xdg-open';
-    const cmdArgs = process.platform === 'win32' ? ['/c', 'start', '', url] : [url];
-    opened = spawn(cmd, cmdArgs, { detached: true, stdio: 'ignore' }).unref() !== null;
-  }
+  const opened = !argv.includes('--no-open') ? launchBrowser(url) : false;
   console.log(JSON.stringify({
     valid: true, status: 'waiting_for_human', opened, url,
     pid: process.pid, port: actual,

@@ -1,5 +1,5 @@
 /*!
- * review-bridge.js —— 审阅页面与宿主之间唯一的说话方式（review-surface/2.0.0）
+ * review-bridge.js —— 页面与审阅宿主之间唯一的说话方式（review-surface/2.0.0）
  *
  * 同一份代码，两种宿主：
  *   有插件：页面在 DSH 侧栏的 iframe 里（sandbox="allow-scripts"，不透明源）→ postMessage

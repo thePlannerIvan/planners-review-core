@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -9,9 +10,26 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SYNC_SCRIPT = join(ROOT, 'scripts', 'sync-annotate-tokens.mjs');
 const ANNOTATE_JS = join(ROOT, 'assets', 'annotate', 'annotate.js');
 
-test('annotate.js Shadow DOM tokens stay byte-identical to assets/workbench-tokens.css', () => {
+test('annotate.js Shadow DOM tokens stay byte-identical to assets/workbench-tokens.css (including via symlinked CLI path)', (t) => {
   const res = spawnSync(process.execPath, [SYNC_SCRIPT, '--check'], { encoding: 'utf8' });
   assert.equal(res.status, 0, res.stderr + res.stdout);
+  assert.match(res.stdout, /OK:/, 'direct --check must print non-empty OK status');
+
+  // Symlinked runtime invocation (e.g. ~/.gemini/config/skills/... -> 02-skills-library/...)
+  const symDir = mkdtempSync(join(tmpdir(), 'sync-tokens-symlink-'));
+  t.after(() => rmSync(symDir, { recursive: true, force: true }));
+  const linkedScript = join(symDir, 'sync-annotate-tokens.mjs');
+  symlinkSync(SYNC_SCRIPT, linkedScript);
+
+  const symCheck = spawnSync(process.execPath, [linkedScript, '--check'], { encoding: 'utf8' });
+  assert.equal(symCheck.status, 0, symCheck.stderr + symCheck.stdout);
+  assert.match(symCheck.stdout, /OK:/, 'symlinked --check must actually execute and emit non-empty status');
+
+  const symJson = spawnSync(process.execPath, [linkedScript, '--check', '--json'], { encoding: 'utf8' });
+  assert.equal(symJson.status, 0, symJson.stderr + symJson.stdout);
+  assert.equal(symJson.stdout.trim().length > 0, true, 'symlinked --check --json must emit JSON');
+  const parsed = JSON.parse(symJson.stdout);
+  assert.deepEqual(parsed, { ok: true, mode: 'check', drifted: false });
 });
 
 test('annotate.js follows DESIGN.md chrome, zero border-left strip, zero window.confirm, zero offline copy export, and zero placeholder leaks', () => {
@@ -34,6 +52,21 @@ test('retired dsh-tokens compat layer files stay removed and unreferenced by act
   ];
   for (const rel of retiredPaths) {
     assert.equal(existsSync(join(ROOT, rel)), false, `retired compat file must not exist: ${rel}`);
+  }
+
+  // Verify no orphan .pyc bytecode remains in scripts/__pycache__ from deleted Python scripts
+  const scriptsDir = join(ROOT, 'scripts');
+  const scriptsPycache = join(scriptsDir, '__pycache__');
+  if (existsSync(scriptsPycache)) {
+    for (const name of readdirSync(scriptsPycache)) {
+      if (!name.endsWith('.pyc')) continue;
+      const stem = name.split('.')[0];
+      assert.equal(
+        existsSync(join(scriptsDir, `${stem}.py`)),
+        true,
+        `orphan bytecode from deleted script must not remain: scripts/__pycache__/${name}`,
+      );
+    }
   }
 
   const activeDocs = [
@@ -90,4 +123,69 @@ test('schema and core reference docs stay reconciled with hardened runtime contr
     false,
     'integration-guide.md must not claim same id keys tabs',
   );
+});
+
+test('pruneOrphanBytecode removes orphan .pyc files of deleted scripts while keeping live module bytecode', async (t) => {
+  const { pruneOrphanBytecode } = await import('../scripts/sync-annotate-tokens.mjs');
+  assert.equal(typeof pruneOrphanBytecode, 'function');
+
+  const sandbox = mkdtempSync(join(tmpdir(), 'orphan-pyc-'));
+  t.after(() => rmSync(sandbox, { recursive: true, force: true }));
+
+  const dirA = join(sandbox, 'only-orphans');
+  mkdirSync(join(dirA, '__pycache__'), { recursive: true });
+  writeFileSync(join(dirA, '__pycache__', 'vendor_dsh_tokens.cpython-312.pyc'), 'dead');
+  writeFileSync(join(dirA, '__pycache__', 'inline_review_tokens.cpython-314.pyc'), 'dead');
+  const removedA = pruneOrphanBytecode(dirA);
+  assert.equal(removedA.length, 2);
+  assert.equal(existsSync(join(dirA, '__pycache__')), false, 'empty __pycache__ must be removed');
+
+  const dirB = join(sandbox, 'mixed');
+  mkdirSync(join(dirB, '__pycache__'), { recursive: true });
+  writeFileSync(join(dirB, 'review_host.py'), '# live\n');
+  writeFileSync(join(dirB, '__pycache__', 'review_host.cpython-312.pyc'), 'live');
+  writeFileSync(join(dirB, '__pycache__', 'vendor_dsh_tokens.cpython-312.pyc'), 'dead');
+  const removedB = pruneOrphanBytecode(dirB);
+  assert.equal(removedB.length, 1);
+  assert.equal(existsSync(join(dirB, '__pycache__', 'review_host.cpython-312.pyc')), true);
+  assert.equal(existsSync(join(dirB, '__pycache__', 'vendor_dsh_tokens.cpython-312.pyc')), false);
+});
+
+test('canonical terminology guard: runtime messages, contracts, scripts, assets, and docs avoid forbidden GLOSSARY terms', async () => {
+  const { admitWriteSync } = await import('../scripts/lib/review-seam-core.mjs');
+  const refusal = admitWriteSync(tmpdir(), '../escape-target.json', 'feedback');
+  assert.equal(refusal.ok, false);
+  assert.equal(refusal.error.includes('围栏'), false, `refusal message must not use forbidden term: ${refusal.error}`);
+  assert.match(refusal.error, /越出允许范围/);
+
+  const forbiddenPattern = /审阅页|修订页|围栏|护栏|闸门|防线|功能开关|Storyline 工作台|核查工作台|ppt-hell|planners-source-index|HyperFrames|review\s+pages?/i;
+  const selfPath = fileURLToPath(import.meta.url);
+  const violations = [];
+
+  function walk(dir) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === '.git' || entry.name === 'node_modules' || entry.name === '__pycache__') continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (full === selfPath) continue;
+      if (!/\.(mjs|js|py|md|json|css|html|txt|ya?ml)$/i.test(entry.name) && entry.name !== 'NOTICE') continue;
+      let text = readFileSync(full, 'utf8');
+      if (entry.name === 'GLOSSARY.md') {
+        text = text
+          .split('\n')
+          .filter((line) => !line.trimStart().startsWith('_Avoid_:'))
+          .join('\n');
+      }
+      const match = text.match(forbiddenPattern);
+      if (match) {
+        violations.push(`${full.slice(ROOT.length + 1)}: matched "${match[0]}"`);
+      }
+    }
+  }
+
+  walk(ROOT);
+  assert.deepEqual(violations, [], `Forbidden GLOSSARY _Avoid_ terms found:\n${violations.join('\n')}`);
 });

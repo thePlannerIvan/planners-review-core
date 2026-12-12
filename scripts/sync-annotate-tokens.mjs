@@ -6,7 +6,7 @@
  * Usage:
  *   node scripts/sync-annotate-tokens.mjs [--check | --sync] [--json]
  */
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -86,7 +86,30 @@ export function buildTokenLines(tokensCss) {
   return lines.join('\n');
 }
 
+export function pruneOrphanBytecode(dir = join(ROOT, 'scripts')) {
+  const pycacheDir = join(resolve(dir), '__pycache__');
+  if (!existsSync(pycacheDir)) return [];
+  const removed = [];
+  for (const name of readdirSync(pycacheDir)) {
+    if (!name.endsWith('.pyc')) continue;
+    const stem = name.split('.')[0];
+    if (!stem || existsSync(join(resolve(dir), `${stem}.py`))) continue;
+    const target = join(pycacheDir, name);
+    try {
+      unlinkSync(target);
+      removed.push(target);
+    } catch { /* ignore concurrent removal */ }
+  }
+  try {
+    if (readdirSync(pycacheDir).length === 0) rmdirSync(pycacheDir);
+  } catch { /* ignore non-empty or already removed */ }
+  return removed;
+}
+
 export function syncAnnotateTokens({ sync = false } = {}) {
+  if (sync) {
+    pruneOrphanBytecode(join(ROOT, 'scripts'));
+  }
   const tokensCss = readFileSync(TOKENS_PATH, 'utf8');
   const annotateSrc = readFileSync(ANNOTATE_PATH, 'utf8');
   const beginIdx = annotateSrc.indexOf(BEGIN_MARKER);
@@ -108,7 +131,16 @@ export function syncAnnotateTokens({ sync = false } = {}) {
   };
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
+const invokedDirectly = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+})();
+
+if (invokedDirectly) {
   const args = new Set(process.argv.slice(2));
   if (args.has('--help') || args.has('-h')) {
     printHelp();

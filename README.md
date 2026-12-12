@@ -22,7 +22,7 @@
 
 ## 一句话看懂：它帮你做什么
 
-平时让 AI 写网页、做报告或画图，最头疼的是“只能靠打字形容哪里要改”（例如“第三行左边那个蓝框往右挪一点”），或者没有桌面端侧栏插件时，交互审阅页面根本打不开。
+平时让 AI 写网页、做报告或画图，最头疼的是“只能靠打字形容哪里要改”（例如“第三行左边那个蓝框往右挪一点”），或者没有桌面端侧栏插件时，交互审阅面根本打不开。
 
 **Planners Review Core** 同时解决了这两件事：
 
@@ -156,8 +156,8 @@ npm run test:python                     # Python 传输层与宿主生命周期�
 
 - [DSH Review Dock](https://github.com/thePlannerIvan/dsh-review-dock) —— DSH 右侧栏宿主插件（与本底座无缝配合）
 - [Planners Note](https://github.com/thePlannerIvan/planners-note) —— 纯净无锚点 Markdown 协作编辑器
-- [Planners Proposal](https://github.com/thePlannerIvan/planners-proposal) —— 商业提案策略共创与 Storyline 工作台
-- [Planners Bypage](https://github.com/thePlannerIvan/planners-bypage) —— 逐页 PPT 文案、配图与核查工作台
+- [Planners Proposal](https://github.com/thePlannerIvan/planners-proposal) —— 商业提案策略共创与提案主线（Storyline）协议
+- [Planners Bypage](https://github.com/thePlannerIvan/planners-bypage) —— 逐页 PPT 正文、内容示意图与核查交付协议
 - [Planners Board](https://github.com/thePlannerIvan/planners-board) —— SVG / PPTX 制作与看图返修工作台
 
 ## English Summary

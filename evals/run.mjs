@@ -112,7 +112,7 @@ for (const [label, mutate, expect] of cases) {
   else bad(`批注层重复注入点没拦住：${JSON.stringify(codes(twice))}`);
 }
 {
-  // 注入点写法的三条闸门 —— 这两种写法真把页面打挂过（第三方与自家页面各一次）
+  // 注入点写法的三条门禁 —— 这两种写法真把页面打挂过（第三方与自家页面各一次）
   const wrong = [
     ['放进 src="" 里', '<script src="{{REVIEW_BRIDGE}}"></script>'],
     ['塞进 <script> 里', '<script>{{REVIEW_BRIDGE}}</script>'],

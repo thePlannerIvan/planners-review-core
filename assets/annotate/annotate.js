@@ -228,7 +228,7 @@
 
   /** 只留标签骨架：文本节点被切分不算"标记被改坏"。 */
   function fingerprint(html) {
-    return String(html).replace(/>[^<]*</g, '><').replace(/\s+/g, ' ');
+    return ('<x>' + String(html) + '</x>').replace(/>[^<]*</g, '><').replace(/\s+/g, ' ');
   }
 
   function pushOp(ops, type, text) {
@@ -1701,7 +1701,7 @@
       return {
         annotations: state.annotations.slice(),
         edits: Array.from(state.edits.entries()).map(function (pair) { return [pair[0], pair[1]]; }),
-        domTexts: Array.from(state.edits.keys()).map(function (el) { return [el, el.textContent]; })
+        domHtmls: Array.from(state.edits.keys()).map(function (el) { return [el, el.innerHTML]; })
       };
     }
 
@@ -1709,7 +1709,10 @@
       state.annotations = snap.annotations.slice();
       state.edits.clear();
       snap.edits.forEach(function (pair) { state.edits.set(pair[0], pair[1]); });
-      snap.domTexts.forEach(function (pair) { if (pair[0].isConnected) pair[0].textContent = pair[1]; });
+      state.originals.forEach(function (value, el) {
+        if (el.isConnected && !state.edits.has(el)) el.innerHTML = value.html;
+      });
+      snap.domHtmls.forEach(function (pair) { if (pair[0].isConnected) pair[0].innerHTML = pair[1]; });
       invalidateSubmissionId();
       refreshChrome();
       if (state.sheetOpen) renderSheet();
@@ -1738,7 +1741,7 @@
             state.annotations = [];
             state.edits.clear();
             state.originals.forEach(function (value, el) {
-              if (el.isConnected) el.textContent = value.text;
+              if (el.isConnected) el.innerHTML = value.html;
             });
           });
           return;
@@ -1752,7 +1755,11 @@
         if (!entry) return;
         if (target.dataset.act === 'revert-edit') {
           runUndoableMutation('已撤销正文改动', function () {
-            if (entry.el.isConnected) entry.el.textContent = entry.before;
+            if (entry.el.isConnected) {
+              var orig = state.originals.get(entry.el);
+              if (orig && typeof orig.html === 'string') entry.el.innerHTML = orig.html;
+              else entry.el.textContent = entry.before;
+            }
             state.edits.delete(entry.el);
           });
         } else {
@@ -2021,15 +2028,21 @@
           var editEl = resolveSelector(item.target && item.target.selector);
           if (!editEl || !item.edit) { lost += 1; return; }
           if (oneLine(editEl.textContent) !== oneLine(item.edit.before)) { lost += 1; return; }
+          var original = state.originals.get(editEl);
+          if (!original) {
+            original = { text: editEl.textContent, html: editEl.innerHTML };
+            state.originals.set(editEl, original);
+          }
           editEl.textContent = item.edit.after;
-          state.originals.set(editEl, { text: item.edit.before, html: editEl.innerHTML });
+          var markupChanged = fingerprint(original.html) !== fingerprint(editEl.innerHTML)
+            || !!item.edit.markup_changed;
           state.edits.set(editEl, {
             el: editEl,
             before: item.edit.before,
             after: item.edit.after,
             ops: item.edit.ops || diffOps(item.edit.before, item.edit.after),
             opsTruncated: !!item.edit.ops_truncated,
-            markupChanged: false
+            markupChanged: markupChanged
           });
           restored += 1;
           return;

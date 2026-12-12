@@ -10,7 +10,7 @@
  *   · id / wake 形状不对
  *   · project_root / dir / entry 不存在
  *   · **dir 落在 project_root 之外**（宿主 serve 的就是 dir，出了树就是把项目外的文件挂出去）
- *   · feedback / draft / watch 落在围栏之外（含符号链接逃逸与悬空目录软链）
+ *   · feedback / draft / watch 落在允许范围之外（含符号链接逃逸与悬空目录软链）
  *   · 入口里没有 {{REVIEW_BRIDGE}} 注入点（桥由宿主注入，页面不能自带副本）
  * 它**不评价**审什么、怎么审 —— 那是 Skill 的事。
  */

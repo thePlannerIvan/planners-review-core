@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "review-surface/2.0.0",
-  "description": "审阅面契约：Skill 交出自己的审阅页面与资产目录，宿主负责显示、serve 资产、落文件、唤醒模型。**契约不表达审阅语义** —— 审什么、能下什么决定、怎么绑版本，全是 Skill 自己的事。",
+  "description": "审阅面契约：Skill 交出自己的入口页面与资产目录，宿主负责显示、serve 资产、落文件、唤醒模型。**契约不表达审阅语义** —— 审什么、能下什么决定、怎么绑版本，全是 Skill 自己的事。",
   "type": "object",
   "additionalProperties": false,
   "required": [

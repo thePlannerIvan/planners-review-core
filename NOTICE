@@ -15,6 +15,6 @@ validators, review interface and documentation. It does not require adding
 the author's identity to client deliverables.
 
 Attribution may appear in repository documents, process HTML pages, review
-pages, validation pages, and developer workflow surfaces. The Skill should
+surfaces, validation pages, and developer workflow surfaces. The Skill should
 not add project branding to final client deliverables by default unless the
 user explicitly requests it.

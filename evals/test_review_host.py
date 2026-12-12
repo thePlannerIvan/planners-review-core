@@ -281,7 +281,7 @@ class HostLifecycle(TempProjects):
 
 
 class MirroredNames(TempProjects):
-    """Python 侧镜像了 CLI 的几个名字。**镜像要有闸门**，否则就是"两份事实各说各话"。"""
+    """Python 侧镜像了 CLI 的几个名字。**镜像要有守卫**，否则就是"两份事实各说各话"。"""
 
     def test_mirrored_names_agree_with_the_cli(self):
         constants = review_host._run('constants')

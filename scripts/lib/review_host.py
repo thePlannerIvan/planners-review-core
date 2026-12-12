@@ -11,7 +11,7 @@
 用它们。生命周期放 Python，就把纯 `.mjs` 的调用方（planners-bypage 全是 `.mjs`，而且它的运行
 契约明确不许假定 `python3` 存在）关在门外；而它们**不能**再写一份 Node 生命周期 —— 那正是
 要消灭的"两份副本各自漂移"。**收到 Node，谁都不多一个依赖**；这一份只是让 Python 调用方
-（ppt-hell / video-craft）不必自己拼命令行。
+（planners-board / video-craft）不必自己拼命令行。
 
 ## 留在这一侧的两件事（都不是判据）
 

@@ -44,13 +44,15 @@ import {
   realpathSync, renameSync, rmSync, statSync, unlinkSync, watch, writeFileSync,
 } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { atomicWriteSync } from './lib/review-seam-core.mjs';
+import { atomicWriteSync, injectBlock, landingOfSync, mimeForPath } from './lib/review-seam-core.mjs';
 import { formatValidationText, validateSurfaceFile } from './validate-surface.mjs';
 
 export const CONTRACT_VERSION = 'review-surface/2.0.0';
 export const BRIDGE_PLACEHOLDER = '{{REVIEW_BRIDGE}}';
+export const ANNOTATE_PLACEHOLDER = '{{REVIEW_ANNOTATE}}';
+export const LOCAL_BRIDGE_BLOCK = '<script>window.__REVIEW_BASE__="/"</script>\n<script src="/__review/bridge.js"></script>';
 export const HOST_STATE_NAME = 'review_host.json';
 export const HOST_LOG_NAME = 'review_host.log';
 export const WAKE_LOG_NAME = 'wake-log.jsonl';
@@ -62,6 +64,31 @@ export const DEFAULT_WAITER_FALLBACK_MS = 5000;
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SERVE_SCRIPT = resolve(HERE, 'serve-review.mjs');
+const ANNOTATE_ASSET_PATH = resolve(HERE, '..', 'assets', 'annotate', 'annotate.js');
+
+let cachedAnnotateBlock = null;
+function readEscapedAnnotateBlock() {
+  const st = statSync(ANNOTATE_ASSET_PATH);
+  if (cachedAnnotateBlock && cachedAnnotateBlock.mtimeMs === st.mtimeMs && cachedAnnotateBlock.size === st.size) {
+    return cachedAnnotateBlock.block;
+  }
+  const escaped = readFileSync(ANNOTATE_ASSET_PATH, 'utf8').replaceAll('</script', '<\\/script');
+  const block = `<script>\n${escaped}\n</script>`;
+  cachedAnnotateBlock = { mtimeMs: st.mtimeMs, size: st.size, block };
+  return block;
+}
+
+/**
+ * 与 `serve-review.mjs` 完全同构的 HTML 注入变换（通信桥 + 可选网页批注层）。
+ * 供本地宿主响应与存活校验共用，消除注入后字节不等导致的误判重复起服。
+ */
+export function renderLocalHtmlBytes(rawHtml, { annotate = false } = {}) {
+  let html = injectBlock(String(rawHtml), BRIDGE_PLACEHOLDER, LOCAL_BRIDGE_BLOCK);
+  if (annotate) {
+    html = injectBlock(html, ANNOTATE_PLACEHOLDER, readEscapedAnnotateBlock());
+  }
+  return Buffer.from(html, 'utf8');
+}
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const text = (value) => (value === undefined || value === null ? '' : String(value));
@@ -97,6 +124,7 @@ export function surfacePaths(surface) {
     dir,
     projectRoot: resolve(base, text(doc.project_root) || '.'),
     entry: resolve(dir, text(doc.entry)),
+    annotate: doc.annotate === true,
     feedback,
     watch: (Array.isArray(doc.watch) ? doc.watch : []).map((rel) => resolve(base, text(rel))),
     wakeLog,
@@ -168,7 +196,7 @@ export function pidAlive(pid) {
  * 反面教材：把"标记该被换成什么"写死在自己这边，宿主一改注入形态判据就**静默**永远为假
  * —— 活着的宿主被判成死的，没有报错，只是每次开审阅多起一个进程。实测踩到过。
  */
-export function servedEntryIsOurs(entry, served) {
+export function servedEntryIsOurs(entry, served, options = {}) {
   let disk;
   try {
     disk = readFileSync(entry, 'utf8');
@@ -176,6 +204,13 @@ export function servedEntryIsOurs(entry, served) {
     return false;
   }
   const body = Buffer.isBuffer(served) ? served : Buffer.from(served);
+  if (options && typeof options.annotate === 'boolean') {
+    return body.equals(renderLocalHtmlBytes(disk, { annotate: options.annotate }));
+  }
+  if (body.equals(renderLocalHtmlBytes(disk, { annotate: false }))
+      || body.equals(renderLocalHtmlBytes(disk, { annotate: true }))) {
+    return true;
+  }
   const at = disk.indexOf(BRIDGE_PLACEHOLDER);
   if (at >= 0) {
     const head = Buffer.from(disk.slice(0, at), 'utf8');
@@ -185,15 +220,7 @@ export function servedEntryIsOurs(entry, served) {
     if (!body.subarray(0, head.length).equals(head)) return false;
     return body.subarray(body.length - tail.length).equals(tail);
   }
-  // 原样 HTML 入口（无 {{REVIEW_BRIDGE}} 标记，如 open-artifact.mjs）：宿主会在 </body> 前或末尾注入桥（及批注层）。
-  if (!body.includes(Buffer.from('/__review/bridge.js', 'utf8'))) return false;
-  const closeBody = /<\/body\s*>/i.exec(disk);
-  const splitAt = closeBody ? closeBody.index : disk.length;
-  const head = Buffer.from(disk.slice(0, splitAt), 'utf8');
-  const tail = Buffer.from(disk.slice(splitAt), 'utf8');
-  if (body.length <= head.length + tail.length) return false;
-  if (!body.subarray(0, head.length).equals(head)) return false;
-  return tail.length === 0 || body.subarray(body.length - tail.length).equals(tail);
+  return false;
 }
 
 async function getBytes(url, timeoutMs = 3000) {
@@ -205,24 +232,33 @@ async function getBytes(url, timeoutMs = 3000) {
 /** origin 上 serve 的，是不是**这个项目的 `dir`**？拿 surface 自己声明的 `watch` 当指纹。 */
 export async function servesThisProject(paths, url) {
   const origin = new URL(url).origin;
+  let realDir = null;
   for (const target of paths.watch) {
     if (!existsSync(target)) continue;
-    let rel;
+    let landed;
+    let encodedRel;
     try {
-      rel = target.slice(paths.dir.length + 1);
-      if (!target.startsWith(paths.dir + '/')) return false;
+      realDir ??= realpathSync(paths.dir);
+      landed = landingOfSync(paths.dir, target);
+      if (!landed.ok) return false;
+      const rel = relative(realDir, landed.target);
+      if (!rel || rel.startsWith('..')) return false;
+      encodedRel = rel.split(sep).map(encodeURIComponent).join('/');
     } catch {
       return false;
     }
     try {
-      const { status, bytes } = await getBytes(`${origin}/${rel}`);
-      if (status !== 200 || !bytes.equals(readFileSync(target))) return false;
+      const { status, bytes } = await getBytes(`${origin}/${encodedRel}`);
+      if (status !== 200) return false;
+      const expected = mimeForPath(landed.target).startsWith('text/html')
+        ? renderLocalHtmlBytes(readFileSync(landed.target, 'utf8'), { annotate: paths.annotate === true })
+        : readFileSync(landed.target);
+      if (!bytes.equals(expected)) return false;
     } catch {
       return false;
     }
-    return true;                                             // 一个项目专属文件对上了就够了
   }
-  return true;                                               // 没有可核对的文件：只凭 pid 与页面
+  return true;
 }
 
 /**
@@ -243,7 +279,7 @@ export async function hostAlive(surface, state = undefined) {
   } catch {
     return null;
   }
-  if (!servedEntryIsOurs(paths.entry, page)) return null;
+  if (!servedEntryIsOurs(paths.entry, page, { annotate: paths.annotate === true })) return null;
   return (await servesThisProject(paths, url)) ? saved : null;
 }
 
@@ -590,13 +626,17 @@ export function launchBrowser(url) {
   const [command, args] = process.platform === 'darwin' ? ['open', [url]]
     : process.platform === 'win32' ? ['cmd', ['/c', 'start', '', url]]
       : ['xdg-open', [url]];
-  const result = spawnSync(command, args, { stdio: 'ignore', timeout: 5000 });
-  return !result.error && result.status === 0;
+  try {
+    const result = spawnSync(command, args, { stdio: 'ignore', timeout: 5000 });
+    return !result.error && result.status === 0;
+  } catch {
+    return false;
+  }
 }
 
 /**
  * surface 合规、宿主活着就复用，死了/没有就现在起一个，然后（默认）**把浏览器打开**。
- * `openBrowser=false` 走 `--no-open`：测试与无头环境必须能关掉。
+ * `openBrowser=false` 走 `--no-open`：测试与无头环境必须能关掉；无图形界面或启动器缺失时平稳降级返回 `opened: false` 与 URL。
  * 调它之前 surface 必须已经写好（各家自己建文档 → `write`）。
  */
 export async function openReview(surface, port = 0, openBrowser = true) {
@@ -605,11 +645,7 @@ export async function openReview(surface, port = 0, openBrowser = true) {
   const live = await hostAlive(paths.surface);
   const started = live === null;
   const state = started ? await startHost(paths.surface, port) : live;
-  let opened = false;
-  if (openBrowser) {
-    opened = launchBrowser(state.url);
-    if (!opened) throw new Error('无法自动打开审阅页面：' + state.url);
-  }
+  const opened = openBrowser ? launchBrowser(state.url) : false;
   return { ...state, started, reused: !started, opened, surface: String(paths.surface), path: state.url };
 }
 
@@ -1145,11 +1181,7 @@ async function main(argv) {
     }
     case 'start': {
       const state = await startHost(surface, args.port === undefined ? 0 : Number(args.port));
-      let opened = false;
-      if (args.open === true) {                       // `start` 默认不开；要开就明说
-        opened = launchBrowser(state.url);
-        if (!opened) throw new Error('无法自动打开审阅页面：' + state.url);
-      }
+      const opened = args.open === true ? launchBrowser(state.url) : false;
       return { ...state, opened };
     }
     case 'stop': {

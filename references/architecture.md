@@ -5,7 +5,7 @@
 ## 一、全景数据流
 
 ```text
-Skill 的审阅页面 ──┐
+Skill 的入口页面 ──┐
 Skill 的项目资产 ──┼→ 审阅宿主（DSH 侧栏宿主 / 本地宿主）→ 原样落盘 → 唤醒对话
 review-bridge.js ──┘
         ↑
@@ -17,7 +17,7 @@ review-bridge.js ──┘
 | 模块 | 职责定位 | 唯一真源内容 | 对外接口 | 明确边界 |
 |---|---|---|---|---|
 | `contracts/review-surface.schema.json` | 审阅面契约 | `review-surface/2.0.0` 字段与语义 | 由校验门禁与双宿主读取 | 不表达业务审阅语义（页、章、版本、决定含义） |
-| `scripts/lib/review-seam-core.mjs` | 双宿主共享接缝内核（唯一真源） | 路径围栏（含悬空/循环目录软链拦截、禁止目录与根目录落点）、HTML 注入点替换、原子写盘、MIME 映射表与限流读体 | 由本地宿主与校验门禁直接导入；字节一致镜像至 `dsh-review-dock/lib/seam-core.js` 并受双仓 SHA-256 零漂移守卫校验 | 零第三方与相对路径依赖，仅用 Node 内置模块 |
+| `scripts/lib/review-seam-core.mjs` | 双宿主共享接缝内核（唯一真源） | 路径包含性门禁（含悬空/循环目录软链拦截、禁止目录与根目录落点）、HTML 注入点替换、原子写盘、MIME 映射表与限流读体 | 由本地宿主与校验门禁直接导入；字节一致镜像至 `dsh-review-dock/lib/seam-core.js` 并受双仓 SHA-256 零漂移守卫校验 | 零第三方与相对路径依赖，仅用 Node 内置模块 |
 | `scripts/validate-surface.mjs` | 校验门禁 | 契约结构、路径包含性与注入点形态校验 | CLI 输出 JSON，并导出纯函数 `validateSurfaceFile` 供同进程直接调用（非零退出即阻断） | 不评价业务审阅设计 |
 | `assets/annotate/annotate.js` | 网页批注脚本（单文件 Shadow DOM） | 四类批注采集（含正文直改自动草稿）、`pagehide` 保活冲刷、无版本号内容指纹守卫、编辑批次 `submissionId` 与 `artifact-annotations/1` | 由宿主在 `annotate: true` 时内联（规范见 [annotate.md](annotate.md)） | 不直接写盘或唤醒，全部通过通信桥收发 |
 | `assets/review-bridge.js` | 统一通信桥 | `postMessage` / `fetch` 双传输、文件、资产、命令、外层信封 `submissionId`、保活草稿、唤醒与主题同步 | `window.ReviewBridge.connect()`（由宿主注入） | 不解释反馈结构或页面版本 |
@@ -49,10 +49,10 @@ review-bridge.js ──┘
 
 ### 核心安全线
 
-1. **统一路径围栏与本地 CSRF 边界（`scripts/lib/review-seam-core.mjs`）**：
-   - `dir`、`entry`、`feedback`、`draft`、`watch` 与 `wake-log.jsonl` 均经共享接缝内核（`dsh-review-dock` 仓内保留字节一致镜像 `lib/seam-core.js`）执行 `realpath` 包含性校验；向上追溯缺失祖先时逐段 `lstat`，阻断悬空与循环目录符号链接，拒绝写入现有符号链接、目录或围栏根目录本身，且落盘严格使用准入返回的规范真实路径。
+1. **统一路径包含性门禁与本地 CSRF 边界（`scripts/lib/review-seam-core.mjs`）**：
+   - `dir`、`entry`、`feedback`、`draft`、`watch` 与 `wake-log.jsonl` 均经共享接缝内核（`dsh-review-dock` 仓内保留字节一致镜像 `lib/seam-core.js`）执行 `realpath` 包含性校验；向上追溯缺失祖先时逐段 `lstat`，阻断悬空与循环目录符号链接，拒绝写入现有符号链接、目录或目标根目录本身，且落盘严格使用准入返回的规范真实路径。
    - 本地宿主全部 6 个状态变更端点（`/__review/write`、`POST /__review/draft`、`/__review/wake`、`/__review/upload`、`/__review/command`、`/__review/shutdown`）统一收口为 `POST` + 严格 `Host` / 同源 `Origin` / `Sec-Fetch-Site(same-origin|none)` + 非简单请求守卫（JSON 强制 `application/json`，二进制上传强制 `X-Review-Bridge: 1`，关停拒绝未带桥头的简单表单/纯文本请求），且零状态文件密钥。
-2. **同源 `iframe` 沙箱与 `postMessage` 资产中转**：自 DSH Review Dock `0.2.5` 起，审阅 `iframe` 使用 `sandbox="allow-scripts allow-same-origin"`（以支持 HyperFrames 等在页内再建同源子帧的嵌入式播放器），因此审阅页被视作同源可信 Skill 代码。通信桥仍由宿主在加载期直接内联注入，父子通信以 `event.source === iframe.contentWindow` 与单实例 `childNonce` 鉴权（跨版本重载时校验调用前捕获的 `childNonce` 并丢弃过期异步回执），资产字节经父页面代取后以 `postMessage(ArrayBuffer)` 传入并由子帧 `URL.createObjectURL`（`await review.asset(rel, { v })`），与无插件本地宿主保持同一接缝协议。
+2. **同源 `iframe` 沙箱与 `postMessage` 资产中转**：自 DSH Review Dock `0.2.5` 起，审阅 `iframe` 使用 `sandbox="allow-scripts allow-same-origin"`（以支持在页内再建同源子帧的嵌入式预览播放器），因此审阅面页面被视作同源可信 Skill 代码。通信桥仍由宿主在加载期直接内联注入，父子通信以 `event.source === iframe.contentWindow` 与单实例 `childNonce` 鉴权（跨版本重载时校验调用前捕获的 `childNonce` 并丢弃过期异步回执），资产字节经父页面代取后以 `postMessage(ArrayBuffer)` 传入并由子帧 `URL.createObjectURL`（`await review.asset(rel, { v })`），与无插件本地宿主保持同一接缝协议。
 
 ### DSH 侧栏宿主实现要求
 
@@ -60,7 +60,7 @@ review-bridge.js ──┘
 - **保持挂载**：注册标签时显式配置 `keepMounted: true`，避免切换标签页触发 React 卸载与 `iframe` 销毁而丢失未提交编辑。
 - **路由守卫**：HTTP 端点统一注册在 `/api` 认证与同源校验下，不注册任何无鉴权路由。
 - **跨副本通信桥与资产探测**：在未通过 `DSH_REVIEW_CORE_DIR` / `reviewCoreDir` 显式钉死路径时，并发（`Promise.all`）探测候选目录并按 `mtime` 选取最新版本（带 TTL 与 `mtime`/`size` 缓存，多副本并存时记录告警）；内联前核对动作表派生的必需 API 表面，缺失必需方法即拒绝内联并明示来源路径。
-- **会话隔离的 2 秒轮询与轮询器回收**：为维持零无鉴权路由红线而不使用 SSE；客户端按对话维护引用计数的 2 秒轮询（`GET /api/review.current?sessionId=...`），宿主仅读取 `watch` 元数据（`mtime`/`size`，且逐项做 `realpath` 围栏核验），步进 `changedSeq` 时由父页面向对应帧转发 `postMessage` `review/changed`（页面局部更新而不整帧重载）。当对话切离屏幕或该对话关联标签全部卸载时自动取消并销毁对应定时器。
+- **会话隔离的 2 秒轮询与轮询器回收**：为维持零无鉴权路由红线而不使用 SSE；客户端按对话维护引用计数的 2 秒轮询（`GET /api/review.current?sessionId=...`），宿主仅读取 `watch` 元数据（`mtime`/`size`，且逐项做 `realpath` 包含性门禁核验），步进 `changedSeq` 时由父页面向对应帧转发 `postMessage` `review/changed`（页面局部更新而不整帧重载）。当对话切离屏幕或该对话关联标签全部卸载时自动取消并销毁对应定时器。
 - **外层信封 `submissionId` 幂等与序列核验**：宿主严守零业务语义（不解析反馈载荷任何业务字段）；支持页面在 `write(payload, { submissionId })` / `wake({ ..., submissionId })` 外层传输信封附带可选 `submissionId`（不写进落盘反馈文件），省略时仅对不透明序列化字节流做 SHA-256 哈希；送达核验记录调用前最大会话序列号 `before` 并仅认可 `seq > before` 的新证据，命中 `seq <= before` 的同 ID 历史记录时立即返回 `409 duplicate`（免除无意义等待），按「已进回合 / 已入队 / 重复 / 未核验 / 未送达」如实回传状态。
 
 ### 本地宿主与注入包维护不变量
@@ -74,7 +74,7 @@ review-bridge.js ──┘
 
 | 修改对象 | 需同步文件 | 影响范围 |
 |---|---|---|
-| 共享接缝内核原语 | `scripts/lib/review-seam-core.mjs` + `dsh-review-dock/lib/seam-core.js` | 双宿主路径围栏、HTML 注入、原子写盘、MIME 与限流读体（受 SHA-256 零漂移守卫） |
+| 共享接缝内核原语 | `scripts/lib/review-seam-core.mjs` + `dsh-review-dock/lib/seam-core.js` | 双宿主路径包含性门禁、HTML 注入、原子写盘、MIME 与限流读体（受 SHA-256 零漂移守卫） |
 | 审阅面契约字段 | `contracts/review-surface.schema.json` + `scripts/validate-surface.mjs` | 全部上游 Skill 审阅面与双宿主实现 |
 | 通信桥 API | `assets/review-bridge.js` + `dsh-review-dock/lib/action-table.js` | 全部依赖通信桥的页面与 DSH 宿主 API 表面检查 |
 | 网页批注脚本或注入点 | `assets/annotate/annotate.js` + `assets/workbench-tokens.css` | 全部 `annotate: true` 的审阅面（协议见 [annotate.md](annotate.md)） |

@@ -5,7 +5,7 @@
  * 用法：
  *   node open-artifact.mjs --entry <artifact.html>
  *        [--title <标题>] [--id <skill/面>]
- *        [--feedback <相对 entry 的文件>] [--draft <相对 entry 的文件>]
+ *        [--feedback <相对 surface 的文件>] [--draft <相对 surface 的文件>]
  *        [--project-root <相对 surface 的路径>] [--dir <相对 surface 的路径>]
  *        [--out <surface 写到哪里>] [--no-draft] [--force] [--json]
  *
@@ -16,9 +16,24 @@
  * 而其中 `dir` / `entry` / `feedback` 的相对基准错了不会报错，只会得到一个
  * "打开成功但永远不落盘"的面。
  */
-import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { basename, dirname, extname, join, resolve } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path'
 import { validateSurfaceFile } from './validate-surface.mjs'
+
+const toPosix = (p) => p.split(sep).join('/')
+
+function commonAncestorDir(paths) {
+  let cur = resolve(paths[0])
+  for (const raw of paths.slice(1)) {
+    const other = resolve(raw)
+    while (cur !== other && !other.startsWith(cur.endsWith(sep) ? cur : cur + sep)) {
+      const parent = dirname(cur)
+      if (parent === cur) break
+      cur = parent
+    }
+  }
+  return cur
+}
 
 function parseArgs(argv) {
   const out = {}
@@ -80,22 +95,40 @@ if (existsSync(outPath) && args.force !== true) {
   die(`已经有一份 surface：${outPath}\n确认要覆盖就加 --force（覆盖同一路径的 review-surface.json 后再次打开会刷新对应标签）。`)
 }
 
+const outDir = dirname(outPath)
+const dirRel = typeof args.dir === 'string' ? args.dir : (toPosix(relative(outDir, entryDir)) || '.')
+const dirAbs = resolve(outDir, dirRel)
+const entryRel = toPosix(relative(dirAbs, entryPath)) || entryName
+const watchRel = toPosix(relative(outDir, entryPath)) || entryName
+const feedbackAbs = feedback === '' ? null : resolve(outDir, feedback)
+const draftAbs = draft === null ? null : resolve(outDir, draft)
+const ancestorTargets = [
+  outDir,
+  dirAbs,
+  ...(feedbackAbs ? [dirname(feedbackAbs)] : []),
+  ...(draftAbs ? [dirname(draftAbs)] : []),
+]
+const projectRootRel = typeof args['project-root'] === 'string'
+  ? args['project-root']
+  : (toPosix(relative(outDir, commonAncestorDir(ancestorTargets))) || '.')
+
 const doc = {
   contract_version: 'review-surface/2.0.0',
   id,
   title,
   description: '在产物上直接改字、点选元素、框选区域',
-  project_root: typeof args['project-root'] === 'string' ? args['project-root'] : '.',
-  dir: typeof args.dir === 'string' ? args.dir : '.',
-  entry: entryName,
+  project_root: projectRootRel,
+  dir: dirRel,
+  entry: entryRel,
   annotate: true,
-  // 产物被重新生成时页面会收到「变了」；watch 只盯这一份，别把同目录的反馈文件也算进去。
-  watch: [entryName],
+  // 产物被重新生成时页面会收到「变了」；watch 只盯这一份（相对 surface 所在目录解析）。
+  watch: [watchRel],
   wake: { mode: 'steer', text: '产物上有新批注（artifact-annotations/1），按批注改这一版。' },
   ...(feedback === '' ? {} : { feedback }),
   ...(draft === null ? {} : { draft }),
   ...(draft === null ? {} : { capabilities: ['draft'] }),
 }
+mkdirSync(outDir, { recursive: true })
 writeFileSync(outPath, `${JSON.stringify(doc, null, 2)}\n`, 'utf8')
 
 const parsed = validateSurfaceFile(outPath)
@@ -110,8 +143,8 @@ const result = {
   id,
   title,
   entry: entryPath,
-  feedback: feedback === '' ? null : resolve(entryDir, feedback),
-  draft: draft === null ? null : resolve(entryDir, draft),
+  feedback: feedbackAbs,
+  draft: draftAbs,
   annotate: true,
   warnings: (parsed.warnings ?? []).map((warning) => `${warning.code}: ${warning.message}`),
   next: `review_open({ surface: ${JSON.stringify(outPath)} })`,

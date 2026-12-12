@@ -590,5 +590,136 @@ test('P6-4: edit-batch submissionId stays identical across retries/failures, rot
   }, { runs: 3, name: 'p6-submission-id-batch' });
 });
 
+test('P6-5: draft restore preserves pre-edit inline HTML snapshot, accurately detects markup_changed, and restores full inline tags on revert-edit and clear', async (t) => {
+  const pw = await loadPlaywright();
+  if (!pw.available) {
+    t.skip(pw.reason);
+    return;
+  }
+
+  const sandbox = mkdtempSync(join(tmpdir(), 'p6-inline-html-restore-'));
+  t.after(() => rmSync(sandbox, { recursive: true, force: true }));
+  const entry = join(sandbox, 'report.html');
+  const originalRichHtml = '核心营收增长 <strong>42%</strong>，超出指引 <code class="delta">+12pt</code>（详见 <a href="#fn1">附注 1</a>）。';
+  const originalPlainText = '无内联标签的普通纯文本段落。';
+  writeFileSync(
+    entry,
+    [
+      '<!doctype html>',
+      '<html lang="zh-CN">',
+      '<head><meta charset="utf-8"><title>内联标签保真测试</title></head>',
+      `<body><main style="padding:48px 24px"><p id="rich">${originalRichHtml}</p><p id="plain">${originalPlainText}</p></main></body>`,
+      '</html>',
+    ].join('\n'),
+    'utf8',
+  );
+
+  const openInfo = openArtifact(entry);
+  const draftFile = openInfo.draft;
+  const hostInfo = await startLocalHost(t, openInfo.surface);
+
+  const browser = await pw.playwright.chromium.launch({ headless: true });
+  t.after(() => browser.close().catch(() => {}));
+  const page = await browser.newPage();
+  await page.goto(hostInfo.url, { waitUntil: 'load' });
+  await page.waitForFunction(() => window.ReviewAnnotate?.getState?.().connected === true);
+
+  // Edit both #rich (flattening inline tags) and #plain (no inline tags), then flush draft
+  await page.evaluate(() => {
+    document.getElementById('ra-host').shadowRoot.querySelector('[data-mode="edit"]').click();
+    const rich = document.getElementById('rich');
+    rich.focus();
+    rich.textContent = '核心营收增长 48%，显著超出指引。';
+    rich.blur();
+
+    const plain = document.getElementById('plain');
+    plain.focus();
+    plain.textContent = '修改后的普通纯文本段落。';
+    plain.blur();
+
+    window.dispatchEvent(new PageTransitionEvent('pagehide'));
+  });
+
+  const savedDraft = await waitForFile(
+    draftFile,
+    (d) => Array.isArray(d?.payload?.annotations) && d.payload.annotations.length === 2,
+    3000,
+  );
+  const savedRich = savedDraft.payload.annotations.find((a) => a.target?.selector === '#rich');
+  const savedPlain = savedDraft.payload.annotations.find((a) => a.target?.selector === '#plain');
+  assert.equal(savedRich?.edit?.markup_changed, true, 'flattening inline tags in #rich must report markup_changed: true');
+  assert.equal(savedPlain?.edit?.markup_changed, false, 'editing plain text #plain without tags must report markup_changed: false');
+
+  // Reload page so restoreDraft restores both edits from disk
+  await page.goto(hostInfo.url, { waitUntil: 'load' });
+  await page.waitForFunction(
+    () => window.ReviewAnnotate?.getState?.().connected === true && window.ReviewAnnotate?.getState?.().edits === 2,
+    null,
+    { timeout: 4000 },
+  );
+
+  const restoredPayload = await page.evaluate(() => window.ReviewAnnotate.payload());
+  const restoredRich = restoredPayload.annotations.find((a) => a.target?.selector === '#rich');
+  const restoredPlain = restoredPayload.annotations.find((a) => a.target?.selector === '#plain');
+  assert.equal(restoredRich?.edit?.markup_changed, true, 'after draft restore, #rich must still report markup_changed: true');
+  assert.equal(restoredPlain?.edit?.markup_changed, false, 'after draft restore, #plain must still report markup_changed: false');
+
+  // Further edit #rich after reload and confirm markup_changed remains true (originals.html was captured before restore mutation)
+  await page.evaluate(() => {
+    document.getElementById('ra-host').shadowRoot.querySelector('[data-mode="edit"]').click();
+    const rich = document.getElementById('rich');
+    rich.focus();
+    rich.textContent = '核心营收增长 50%，大幅超出指引。';
+    rich.blur();
+  });
+  const tweakedPayload = await page.evaluate(() => window.ReviewAnnotate.payload());
+  const tweakedRich = tweakedPayload.annotations.find((a) => a.target?.selector === '#rich');
+  assert.equal(tweakedRich?.edit?.markup_changed, true, 'further editing #rich after draft restore must still detect inline markup change');
+
+  // Open annotation sheet and click single-item revert (`[data-act="revert-edit"]`) on #rich (editKey 0)
+  await page.evaluate(() => {
+    const sr = document.getElementById('ra-host').shadowRoot;
+    sr.querySelector('[data-act="sheet"]').click();
+    const cards = [...sr.querySelectorAll('.card.edit')];
+    const richCard = cards.find((c) => c.textContent.includes('50'));
+    richCard.querySelector('[data-act="revert-edit"]').click();
+  });
+
+  const afterSingleRevert = await page.evaluate(() => ({
+    richHtml: document.getElementById('rich').innerHTML,
+    hasStrong: Boolean(document.querySelector('#rich strong')),
+    hasCode: Boolean(document.querySelector('#rich code.delta')),
+    hasLink: document.querySelector('#rich a')?.getAttribute('href') || null,
+    plainText: document.getElementById('plain').textContent,
+    editsCount: window.ReviewAnnotate.getState().edits,
+  }));
+  assert.equal(afterSingleRevert.richHtml, originalRichHtml, 'single-item revert-edit must restore full original inline HTML');
+  assert.equal(afterSingleRevert.hasStrong, true);
+  assert.equal(afterSingleRevert.hasCode, true);
+  assert.equal(afterSingleRevert.hasLink, '#fn1');
+  assert.equal(afterSingleRevert.plainText, '修改后的普通纯文本段落。');
+  assert.equal(afterSingleRevert.editsCount, 1);
+
+  // Undo the revert via toast undo button -> re-applies edit, then Clear all -> restores full original inline HTML again
+  await page.evaluate(() => {
+    const sr = document.getElementById('ra-host').shadowRoot;
+    sr.querySelector('.toast-undo').click();
+  });
+  assert.equal(await page.evaluate(() => window.ReviewAnnotate.getState().edits), 2);
+
+  await page.evaluate(() => {
+    const sr = document.getElementById('ra-host').shadowRoot;
+    sr.querySelector('[data-act="clear"]').click();
+  });
+  const afterClear = await page.evaluate(() => ({
+    richHtml: document.getElementById('rich').innerHTML,
+    plainText: document.getElementById('plain').textContent,
+    editsCount: window.ReviewAnnotate.getState().edits,
+  }));
+  assert.equal(afterClear.richHtml, originalRichHtml, 'clear must also restore full original inline HTML');
+  assert.equal(afterClear.plainText, originalPlainText);
+  assert.equal(afterClear.editsCount, 0);
+});
+
 
 
