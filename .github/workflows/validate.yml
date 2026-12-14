@@ -16,7 +16,7 @@ jobs:
     env:
       REVIEW_TEST_NO_OPEN: '1'
     steps:
-      # 回归里有几条用例要真的解析到 Bypage / Proposal 的适配器，所以按运行时的目录形状
+      # 回归里有几条用例要真的解析到 Bypage / Board 等兄弟仓的适配器，所以按运行时的目录形状
       # 把兄弟仓放到同一棵树下；缺了它们只会跑过一半还看不出缺的是什么。
       - uses: actions/checkout@v4
         with:
@@ -25,10 +25,6 @@ jobs:
         with:
           repository: thePlannerIvan/planners-bypage
           path: 02-skills-library/02-content-assembly/planners-bypage
-      - uses: actions/checkout@v4
-        with:
-          repository: thePlannerIvan/planners-proposal
-          path: 02-skills-library/02-content-assembly/planners-proposal
       - uses: actions/checkout@v4
         with:
           repository: thePlannerIvan/planners-fact-check
