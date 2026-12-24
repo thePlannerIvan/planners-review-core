@@ -12,7 +12,7 @@
 
 <p align="center">
   <a href="https://demyth.info/skills/#planners-review-core" title="在 Planner's Desk 展厅查看完整说明与安装">
-    <img src="https://demyth.info/skills/media/planners-review-core-preview-v1.webp" alt="Planners Review Core 产品交互演示：任意网页，一键框选批注" width="100%" />
+    <img src="https://demyth.info/skills/media/planners-review-core-preview-v4.webp" alt="Planners Review Core 产品交互演示：任意网页，一键框选批注" width="100%" />
   </a>
 </p>
 
