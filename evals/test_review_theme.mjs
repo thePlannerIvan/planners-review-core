@@ -513,11 +513,13 @@ test('annotate.js hides offline copy export sheet and disables submit cleanly wh
 test('SKILL.md / README.md / references/annotate.md expose explicit user HTML annotation entry without blanket non-trigger block', () => {
   const skill = readFileSync(join(ROOT, 'SKILL.md'), 'utf8');
   const readme = readFileSync(join(ROOT, 'README.md'), 'utf8');
+  assert.match(readme, /\]\(TECHNICAL\.md\)/);
+  const docs = readme + '\n' + readFileSync(join(ROOT, 'TECHNICAL.md'), 'utf8');
   const annotateRef = readFileSync(join(ROOT, 'references', 'annotate.md'), 'utf8');
 
   assert.equal(skill.includes('不由用户直接触发'), false, 'SKILL.md must not block direct user invocation');
   assert.match(skill, /open-artifact\.mjs --entry/, 'SKILL.md must document open-artifact.mjs --entry');
   assert.match(skill, /artifact-annotations\/1/, 'SKILL.md must mention artifact-annotations/1');
-  assert.match(readme, /open-artifact\.mjs --entry/, 'README.md must document open-artifact.mjs --entry');
+  assert.match(docs, /open-artifact\.mjs --entry/, 'README.md must document open-artifact.mjs --entry');
   assert.match(annotateRef, /open-artifact\.mjs/, 'references/annotate.md must document open-artifact.mjs');
 });
