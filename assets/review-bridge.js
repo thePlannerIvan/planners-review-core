@@ -464,6 +464,8 @@
           if (capabilities.indexOf('draft') < 0) return Promise.reject(new Error('这个宿主没有声明 draft 能力'));
           return call('draftRead');
         },
+        retry: function (id) { return call('retry',{submissionId:id}); },
+        receipt: function (id) { return call('receipt',{submissionId:id}); },
         wake: function (payload) {
           if (stale.isActive()) { stale.renderBanner(); return Promise.reject(stale.makeError()); }
           return call('wake', payload || {});
@@ -524,8 +526,10 @@
     }
     var stale = createStaleHostGuard(emit);
 
+    var generation;
     function post(path, body, structured, extraHeaders, fetchOpts) {
       var headers = { 'content-type': 'application/json' };
+      if (generation) headers['X-Review-Generation']=generation;
       if (extraHeaders) {
         Object.keys(extraHeaders).forEach(function (k) { headers[k] = extraHeaders[k]; });
       }
@@ -589,11 +593,13 @@
         capabilities = value.capabilities || [];
         readOnlyRule = normalizeReadOnlyCommands(value.readOnlyCommands || value.read_only_commands) || readOnlyRule;
         stale.observe(value);
+        if(value.originBound) return post('attach',{}).then(function(result){generation=result.generation;});
       })
       .catch(function () { /* 拿不到就当作不支持 */ });
 
     return capabilitiesReady.then(function () { return withThemeProperty({
       transport: 'http',
+      originBound: Boolean(generation),
       bridgeVersion: VERSION,
       surface: null,
       capabilities: capabilities,
@@ -627,6 +633,8 @@
           .then(function (response) { return response.ok ? response.json() : { draft: null }; })
           .catch(function () { return { draft: null }; });
       },
+      retry: function (id) { return generation ? post('retry',{submissionId:id}) : Promise.resolve({state:'unknown'}); },
+      receipt: function (id) { return generation ? post('receipt',{submissionId:id}) : Promise.resolve({state:'unknown'}); },
       wake: function (payload) {
         if (stale.isActive()) { stale.renderBanner(); return Promise.reject(stale.makeError()); }
         return post('wake', payload || {});
@@ -636,7 +644,7 @@
         if (stale.isActive()) { stale.renderBanner(); return Promise.reject(stale.makeError()); }
         return fetch(base + '__review/upload?rel=' + encodeURIComponent(rel), {
           method: 'POST',
-          headers: { 'X-Review-Bridge': '1' },
+          headers: generation ? { 'X-Review-Bridge': '1', 'X-Review-Generation': generation } : { 'X-Review-Bridge': '1' },
           body: file
         })
           .then(function (response) {

@@ -1,14 +1,17 @@
 # <img src="assets/planners-desk.svg" width="32" height="32" alt="" /> Planners Review Core
 
+在原对话说「启动工作台」，由业务 Skill 生成审阅面。Codex 使用内置浏览器，Antigravity 使用会话内启动的本地宿主，DSH 使用独立 Review Dock。详见[桌面操作](SKILL.md)和[接入指南](references/integration-guide.md)。应用内全屏需要宿主支持，普通链接只提供页面访问。
+
+
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-2563eb)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%3E%3D20-339933)](https://nodejs.org)
 [![Tests](https://github.com/thePlannerIvan/planners-review-core/actions/workflows/validate.yml/badge.svg)](https://github.com/thePlannerIvan/planners-review-core/actions/workflows/validate.yml)
 
-给已有 HTML 页面加上框选批注，也为 Note 和 Board 提供浏览器审阅支持。
+为 Note、Board 和第三方工作台提供通信桥、本地宿主与审阅面校验。DSH 侧栏另装 Review Dock。
 
-> 用 $planners-review-core 打开当前目录的 report.html，让我框选一处并提交批注。
+> 用 $planners-review-core 校验并打开当前目录的 review-surface.json。
 
-准备本地 HTML 文件、Node.js 20+ 和浏览器。可选用 DSH Review Dock 在侧栏审阅。
+独立 HTML 网页批注由 [Planners Annotate](https://github.com/thePlannerIvan/planners-annotate) 提供。旧批注面请用原件重建，沿用原反馈和草稿路径。普通审阅面无需安装批注组件。
 
 ## 安装
 

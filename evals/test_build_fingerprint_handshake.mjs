@@ -715,7 +715,7 @@ process.stdout.write(JSON.stringify({ ok: true, echoed: p }) + '\\n');
   }
 });
 
-test('Slice 3b (Chromium): stale host renders visible top Chinese banner with zero border-left and blocks annotate.js submission', async (t) => {
+test('Slice 3b (Chromium): stale host renders visible top Chinese banner with zero border-left and blocks page submission', async (t) => {
   const pw = loadPlaywright();
   if (!pw.available) {
     t.skip(pw.reason);
@@ -730,14 +730,13 @@ test('Slice 3b (Chromium): stale host renders visible top Chinese banner with ze
 
   const docDir = join(base, 'project');
   mkdirSync(docDir, { recursive: true });
-  const htmlPath = join(docDir, 'report.html');
-  writeFileSync(htmlPath, '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>简报</title></head><body><main><h1 id="h1">第一条判断</h1></main></body></html>', 'utf8');
-
-  const openRes = spawnSync(process.execPath, [join(coreCopy, 'scripts', 'open-artifact.mjs'), '--entry', htmlPath, '--json'], {
-    encoding: 'utf8',
-  });
-  assert.equal(openRes.status, 0, openRes.stderr + openRes.stdout);
-  const { surface } = JSON.parse(openRes.stdout);
+  const surface = join(docDir, 'review-surface.json');
+  writeFileSync(join(docDir, 'report.html'), '<body>\n{{REVIEW_BRIDGE}}\n<script>window.probe = ReviewBridge.connect()</script></body>');
+  writeFileSync(surface, JSON.stringify({
+    contract_version: 'review-surface/2.0.0', id: 'demo/probe', title: 'Probe',
+    project_root: '.', dir: '.', entry: 'report.html', feedback: 'feedback.json',
+    wake: { mode: 'queue', text: 'done' },
+  }));
 
   const host = await spawnIsolatedLocalHost(t, { coreDir: coreCopy, surfacePath: surface });
 
@@ -770,30 +769,14 @@ test('Slice 3b (Chromium): stale host renders visible top Chinese banner with ze
   assert.equal(bannerFacts.role, 'alert');
   assert.match(bannerFacts.text, /请先重启侧栏\/宿主再编辑/);
 
-  // Attempt to add an annotation and click Submit -> must reject, show failure toast, never write annotations.json
-  await page.evaluate(() => {
-    document.getElementById('ra-host').shadowRoot.querySelector('[data-mode="element"]').click();
+  const rejection = await page.evaluate(async () => {
+    const bridge = await window.probe;
+    try { await bridge.write({ decision: 'accept' }); }
+    catch (error) { return error.code; }
+    return 'unexpected success';
   });
-  await page.locator('#h1').click();
-  await page.waitForFunction(() => {
-    const pop = document.getElementById('ra-host')?.shadowRoot?.querySelector('.pop');
-    return pop && !pop.hidden;
-  });
-  await page.evaluate(() => {
-    const sr = document.getElementById('ra-host').shadowRoot;
-    sr.querySelector('.pop textarea').value = '尝试在旧宿主提交';
-    sr.querySelector('.pop .save').click();
-    sr.querySelector('.bar .submit').click();
-  });
-
-  await page.waitForFunction(() => {
-    const toast = document.getElementById('ra-host')?.shadowRoot?.querySelector('.toast');
-    return Boolean(toast?.classList.contains('show') && toast?.textContent?.includes('写入失败'));
-  }, null, { timeout: 4000 });
-
-  const toastText = await page.evaluate(() => document.getElementById('ra-host').shadowRoot.querySelector('.toast').textContent);
-  assert.equal(toastText.includes('已提交'), false, 'must never claim submission succeeded on stale host');
-  assert.equal(existsSync(join(docDir, 'annotations.json')), false, 'annotations.json must not be written by stale host');
+  assert.equal(rejection, 'STALE_HOST_RESTART_REQUIRED');
+  assert.equal(existsSync(join(docDir, 'feedback.json')), false);
 });
 
 

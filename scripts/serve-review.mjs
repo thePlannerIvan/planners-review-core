@@ -5,7 +5,7 @@
  * 用法：node serve-review.mjs <review-surface.json> [--port 0] [--no-open] [--idle-hours 4] [--log <path>]
  *
  * 做四件事，与 DSH 插件那边**同构**：serve `dir`、写 feedback、收 wake、报版本令牌。
- * 区别只有一个：这里没有 Agent 可以唤醒 —— 人回对话说一声。所以 wake 落一行日志并打印提示。
+ * 绑定原对话后由宿主投递。无绑定时仅保存或交给显式等待者。
  *
  * 页面完全不用改：它引用的 review-bridge.js 会自动发现"没有父窗口"，切到 fetch 通道。
  */
@@ -47,6 +47,7 @@ import {
   WAKE_LOG_NAME,
   launchBrowser,
   readWaiterStatus,
+  withWaiterLockSync,
   renderLocalHtmlBytes,
 } from './review-host.mjs';
 import { validateSurfaceFile } from './validate-surface.mjs';
@@ -99,25 +100,61 @@ if (!verdict.valid) {
 
 const doc = JSON.parse(readFileSync(surfacePath, 'utf8'));
 const surfaceDir = dirname(surfacePath);
+import {createFeedback} from './lib/feedback.mjs';
+import {desktopOrigin,desktopDelivery} from './lib/desktop.mjs';
+const origin = process.env.PLANNERS_REVIEW_BIND==='1' ? desktopOrigin() : null;
+const deliver = origin && desktopDelivery(origin);
+const feedback = origin && createFeedback({origin,surface:surfacePath,deliver});
+let generation;
+
 const PROJECT_ROOT_LEXICAL = resolve(surfaceDir, doc.project_root);
 const ROOT_LEXICAL = resolve(surfaceDir, doc.dir);
 const PROJECT_ROOT = realpathSync(PROJECT_ROOT_LEXICAL);
 const ROOT = realpathSync(ROOT_LEXICAL);
 // 没有插件：命令后端按 host=local 走「落收件箱」，页面不会假装唤醒了模型。
 const COMMAND_SURFACE = {
-  data: doc, file: surfacePath, base: surfaceDir, host: 'local',
+  data: doc, file: surfacePath, base: surfaceDir, origin, host: 'local',
   projectRoot: PROJECT_ROOT, dir: ROOT,
 };
 const ENTRY = doc.entry;
-// 与内容无关的批注层：`annotate: true` 时把公共件的 annotate.js 内联进页面。
-// 不透明帧里取不到 /assets 下的脚本（和桥同一个原因），所以只能内联。
-const ANNOTATE = doc.annotate === true;
 const FEEDBACK = doc.feedback ? resolve(surfaceDir, doc.feedback) : null;
 // 草稿：和 feedback 分开两个文件。feedback 是**决定**（人点了提交、模型要收件），
 // draft 是**还没提交的草稿**（页面拿它做「刷新不丢」，模型不当它是收件）。
 const DRAFT = doc.draft ? resolve(surfaceDir, doc.draft) : null;
 const WAKE_LOG = FEEDBACK ? join(dirname(FEEDBACK), WAKE_LOG_NAME) : join(surfaceDir, WAKE_LOG_NAME);
 const WAITER_FILE = join(dirname(WAKE_LOG), WAITER_STATE_NAME);
+function matchingWaiter() {
+  const {online,lease}=readWaiterStatus(surfacePath,{waiterFile:WAITER_FILE});
+  if(!online || !lease.waiter_id) return null;
+  if(!feedback && lease.binding) return null;
+  if(feedback && (lease.binding!==feedback.binding || lease.session_id!==origin.thread)) return null;
+  return lease.waiter_id;
+}
+
+function dispatchBox(unit=null) {
+  if(deliver) return {box:feedback,via:origin.host};
+  const waiter=matchingWaiter();
+  if(!waiter) return {box:feedback,via:'none'};
+  const box=createFeedback({origin,surface:surfacePath,deliver:async ({submissionId})=>{
+    const target=admitWrite(PROJECT_ROOT_LEXICAL,WAKE_LOG,'wake-log');
+    if(!target.ok) return {state:'undelivered'};
+    const offered=withWaiterLockSync(WAITER_FILE,()=>{
+      if(matchingWaiter()!==waiter || !feedback.offer(waiter,submissionId,unit)) return false;
+      // Only signal the watcher. No request contents or private paths in the shared log.
+      appendFileSync(target.target,JSON.stringify({kind:'waiter-ready',waiter_id:waiter})+'\n');
+      return true;
+    });
+    if(!offered) return {state:'undelivered'};
+    for(let i=0;i<40;i++){
+      const receipt=feedback.receipt(submissionId);
+      if(receipt.via==='waiter') return receipt;
+      await new Promise(resolve=>setTimeout(resolve,25));
+    }
+    return {state:'accepted-unverified'};
+  }});
+  return {box,via:'waiter'};
+}
+
 const SURFACE_DIR_REAL = realpathSync(surfaceDir);
 const HOST_STATE_FILE = join(surfaceDir, HOST_STATE_NAME);
 const HOST_LOG_FILE = join(surfaceDir, HOST_LOG_NAME);
@@ -398,6 +435,25 @@ const server = createServer(async (req, res) => {
 
     if (url.startsWith('/__review/')) {
       const pathname = url.split('?')[0];
+      if (feedback && pathname === '/__review/attach') {
+        if (!guardLocalMutation(req,res,'json')) return;
+        generation=randomUUID();
+        return json(res,200,{generation});
+      }
+      if (feedback && req.method==='POST' && pathname!=='/__review/shutdown'
+          && (!generation || req.headers['x-review-generation']!==generation)) {
+        return json(res,409,{ok:false,error:'该工作台已重新打开，请使用最新标签'});
+      }
+      if (feedback && ['/__review/receipt','/__review/retry'].includes(pathname)) {
+        if (!guardLocalMutation(req,res,'json')) return;
+        const {submissionId}=JSON.parse(await readBody(req));
+        if (pathname==='/__review/retry') {
+          const build=hostBuildStatus();
+          if(build.staleHost) return json(res,409,staleHostFailure(build));
+          return json(res,200,await dispatchBox().box.retry(submissionId));
+        }
+        return json(res,200,feedback.receipt(submissionId));
+      }
       if (pathname === '/__review/command') {
         if (!guardLocalMutation(req, res, 'json')) return;
         try {
@@ -437,6 +493,11 @@ const server = createServer(async (req, res) => {
         try {
           const rawBody = await readBody(req);
           const payload = JSON.parse(rawBody);
+          const sid=req.headers['x-review-submission-id']?.trim();
+          if(feedback && sid) {
+            if(!feedback.prepare(sid,payload))
+              return json(res,200,{ok:true,persisted:true,duplicate:true});
+          }
           mkdirSync(dirname(admitted.target), { recursive: true });
           // 接入日志（append-only）：只记宿主自身投递回执与载荷字节，不窥探或复写上层业务字段。
           try {
@@ -457,6 +518,7 @@ const server = createServer(async (req, res) => {
             }
           } catch { /* 兜底，不是主路径 */ }
           atomicWrite(admitted.target, JSON.stringify(payload, null, 2) + '\n');
+          if(feedback && sid) feedback.confirm(sid);
           console.log(`反馈已写入 ${admitted.target}`);
           return json(res, 200, { ok: true, path: admitted.target, persisted: true });
         } catch (error) { return json(res, 400, { ok: false, error: error.message }); }
@@ -499,8 +561,9 @@ const server = createServer(async (req, res) => {
         const readOnlyCommands = EFFECTIVE_CAPABILITIES.includes('command') ? resolveReadOnlyCommands(doc) : null;
         return json(res, 200, {
           capabilities: EFFECTIVE_CAPABILITIES,
+          originBound: Boolean(feedback),
           ...(readOnlyCommands ? { readOnlyCommands } : {}),
-          waiter_online: readWaiterStatus(surfacePath, { waiterFile: WAITER_FILE }).online,
+          waiter_online: Boolean(matchingWaiter()),
           staleHost: build.staleHost,
           loadedBuildHash: build.loadedBuildHash,
           diskBuildHash: build.diskBuildHash,
@@ -574,16 +637,28 @@ const server = createServer(async (req, res) => {
             ? req.headers['x-review-submission-id'].trim()
             : '';
           const submissionId = bodySid || headerSid || null;
+          if (feedback) {
+            const id=submissionId || randomUUID();
+            feedback.assertConfirmed(id, Boolean(submissionId && FEEDBACK && !EFFECTIVE_CAPABILITIES.includes('command')));
+            const {box,via}=dispatchBox(payload.unit);
+            const delivery=box.submit(id,text);
+            const result=await Promise.race([delivery,new Promise(resolve=>{
+              const timer=setTimeout(()=>resolve(feedback.receipt(id)),1200);
+              timer.unref();
+            })]);
+            return json(res,200,{ok:true,via,woke:result.state==='queued',...result});
+          }
+          const waiterId=matchingWaiter();
           mkdirSync(dirname(wakeAdmitted.target), { recursive: true });
           appendFileSync(wakeAdmitted.target, JSON.stringify({
             at: new Date().toISOString(),
             kind: 'wake',
+            ...(waiterId?{waiter_id:waiterId}:{}),
             unit: payload.unit ?? null,
             text,
             submission_id: submissionId,
           }) + '\n', 'utf8');
-          const waiterStatus = readWaiterStatus(surfacePath, { waiterFile: WAITER_FILE });
-          if (waiterStatus.online) {
+          if (waiterId) {
             console.log(`\n>>> 这一页定了（${payload.unit ?? '未指名'}）：${text}\n>>> 已通知在线监听的对话（wait）。\n`);
             return json(res, 200, { ok: true, woke: true, via: 'waiter', log: wakeAdmitted.target });
           }
@@ -614,7 +689,7 @@ const server = createServer(async (req, res) => {
     if (type.startsWith('text/html')) {
       // 桥由宿主注入：页面里那个注入点在这一步被换掉
       // 注入了桥的 HTML 不认 Range：字节偏移对应的是磁盘上那一份，切一半会把注入点切坏。
-      const bytes = renderLocalHtmlBytes(readFileSync(target, 'utf8'), { annotate: ANNOTATE });
+      const bytes = renderLocalHtmlBytes(readFileSync(target, 'utf8'));
       res.writeHead(200, {
         'content-type': type,
         'content-length': bytes.length,
@@ -730,7 +805,8 @@ server.listen(portArg, '127.0.0.1', () => {
   }, null, 2));
   if (typeof process.send === 'function' && process.connected) {
     try {
-      process.send({ type: 'ready', port: actual, url, pid: process.pid });
+      // The parent can consume the log and disconnect while this frame is in flight.
+      process.send({ type: 'ready', port: actual, url, pid: process.pid }, () => {});
     } catch { /* parent disconnected or non-IPC */ }
   }
 });

@@ -1,12 +1,15 @@
 ---
 status: accepted
+partially_superseded_by: ADR-0004
 ---
 
 # 网页批注 Shadow DOM 浮层的自宿主工作台令牌同步
 
+> [ADR-0004](0004-annotation-ownership.md) 调整归属。Shadow DOM 隔离与令牌同步仍有效。
+
 `网页批注（Artifact Annotation）`脚本以单文件 Shadow DOM 浮层挂载于任意外部静态 HTML 产物（如定性/定量分析简报、方法库阅读页或独立网页）之上，既无法直接读取外部页面作用域的 CSS 变量，也不能向外部页面 `<head>` 注入工作台样式表污染原产物自身的排版视觉，同时还必须在无网络与不透明侧栏沙箱内零外部依赖离线运行。
 
-因此，`planners-review-core` 在仓内托管一份自包含的工作台基础令牌副本（`--wb-*`，覆盖明暗双宿主与减动效语义），通过确定性同步脚本将基础令牌内联写入批注脚本的 Shadow DOM `:host` / `:host-context` 样式块，并由单测与库级发布`门禁（Gate）`执行字节级零漂移校验，不再维护任何面向下游业务工作台的跨仓共享样式兼容层。
+因此，`planners-annotate` 在仓内托管一份自包含的工作台基础令牌副本（`--wb-*`，覆盖明暗双宿主与减动效语义），通过确定性同步脚本将基础令牌内联写入批注脚本的 Shadow DOM `:host` / `:host-context` 样式块，并由单测与库级发布`门禁（Gate）`执行字节级零漂移校验，不再维护任何面向下游业务工作台的跨仓共享样式兼容层。
 
 ## Considered Options
 

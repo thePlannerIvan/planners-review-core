@@ -331,6 +331,8 @@ function surfaceEnvOf(surface, root, dir) {
     PLANNERS_SURFACE_FILE: surfaceFile,
     PLANNERS_SURFACE_BASE: surfaceBase,
     PLANNERS_REVIEW_HOST: host,
+    PLANNERS_ORIGIN_HOST: surface.origin?.host || "",
+    PLANNERS_ORIGIN_THREAD: surface.origin?.thread || "",
   };
 }
 

@@ -66,6 +66,8 @@ async function getJson(origin, path) {
 
 function spawnWait(t, surface, args = []) {
   const child = spawn(process.execPath, [CLI, 'wait', surface, ...args], {
+    // These fixtures exercise the unbound log reader even inside a desktop session.
+    env: { ...process.env, CODEX_THREAD_ID: '', ANTIGRAVITY_CONVERSATION_ID: '' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let stdout = '';

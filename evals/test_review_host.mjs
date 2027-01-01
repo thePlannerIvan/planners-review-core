@@ -113,7 +113,7 @@ test('servedEntryIsOurs recognizes bridge-injected entries (with or without plac
   const page = Buffer.from(await (await fetch(state.url)).arrayBuffer());
   assert.equal(servedEntryIsOurs(entry, page), true);
 
-  // Raw HTML without {{REVIEW_BRIDGE}} (e.g. open-artifact.mjs) must also be recognized and reused
+  // Raw HTML without {{REVIEW_BRIDGE}} must also be recognized and reused
   const rawSurface = makeProject(t, 'raw-inject');
   const rawEntry = join(rawSurface, '..', 'index.html');
   writeFileSync(rawEntry, '<!doctype html><html><body><h1>Unmodified Report</h1></body></html>\n', 'utf8');
@@ -125,60 +125,13 @@ test('servedEntryIsOurs recognizes bridge-injected entries (with or without plac
   assert.equal(servedEntryIsOurs(rawEntry, readFileSync(rawEntry)), false);
 });
 
-test('consecutive open/alive calls on open-artifact static HTML and annotate:true surfaces 100% reuse live host across all placeholder forms', async (t) => {
-  const OPEN_ARTIFACT = fileURLToPath(new URL('../scripts/open-artifact.mjs', import.meta.url));
+test('consecutive open/alive calls on ordinary surfaces 100% reuse live host across all placeholder forms', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'review-host-reuse-artifact-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
-  // 1) Standalone static HTML via open-artifact.mjs (annotate: true, watch: [entryName], no placeholders)
-  const reportHtml = join(dir, '季度报告.html');
-  writeFileSync(reportHtml, '<!doctype html><html><head><title>季度报告</title></head><body><h1>结论</h1></body></html>\n', 'utf8');
-  const genRes = spawnSync(process.execPath, [OPEN_ARTIFACT, '--entry', reportHtml, '--json'], { encoding: 'utf8' });
-  assert.equal(genRes.status, 0, genRes.stderr + genRes.stdout);
-  const { surface: artifactSurface } = JSON.parse(genRes.stdout);
-
-  const firstOpen = await openReview(artifactSurface, 0, false);
-  t.after(() => stopHost(firstOpen));
-  assert.equal(firstOpen.started, true);
-  assert.equal(firstOpen.reused, false);
-
-  const secondOpen = await openReview(artifactSurface, 0, false);
-  t.after(() => (secondOpen.pid !== firstOpen.pid ? stopHost(secondOpen) : undefined));
-  assert.equal(secondOpen.started, false, 'second open on open-artifact surface must not spawn a second server');
-  assert.equal(secondOpen.reused, true, 'second open on open-artifact surface must reuse existing host');
-  assert.equal(secondOpen.pid, firstOpen.pid);
-  assert.equal(secondOpen.port, firstOpen.port);
-
-  // CLI `open --no-open` + `wait --timeout 80` also reuse the exact same running PID/port
-  const cliOpen = spawnSync(process.execPath, [CLI, 'open', artifactSurface, '--no-open'], { encoding: 'utf8' });
-  assert.equal(cliOpen.status, 0, cliOpen.stderr + cliOpen.stdout);
-  const cliOpenJson = JSON.parse(cliOpen.stdout);
-  assert.equal(cliOpenJson.reused, true);
-  assert.equal(cliOpenJson.pid, firstOpen.pid);
-  assert.equal(cliOpenJson.port, firstOpen.port);
-
-  const cliWait = spawnSync(process.execPath, [CLI, 'wait', artifactSurface, '--timeout', '80'], { encoding: 'utf8' });
-  assert.equal(cliWait.status, 0, cliWait.stderr + cliWait.stdout);
-  assert.equal((await hostAlive(artifactSurface))?.pid, firstOpen.pid);
-
-  // Also test .htm standalone artifact via open-artifact.mjs
-  const htmDir = join(dir, 'htm-case');
-  mkdirSync(htmDir, { recursive: true });
-  const htmEntry = join(htmDir, 'legacy.htm');
-  writeFileSync(htmEntry, '<!doctype html><html><head><title>Legacy HTM</title></head><body><p>ok</p></body></html>\n', 'utf8');
-  const htmGen = spawnSync(process.execPath, [OPEN_ARTIFACT, '--entry', htmEntry, '--json'], { encoding: 'utf8' });
-  assert.equal(htmGen.status, 0, htmGen.stderr + htmGen.stdout);
-  const htmSurface = JSON.parse(htmGen.stdout).surface;
-  const htmFirst = await openReview(htmSurface, 0, false);
-  t.after(() => stopHost(htmFirst));
-  const htmSecond = await openReview(htmSurface, 0, false);
-  assert.equal(htmSecond.reused, true);
-  assert.equal(htmSecond.pid, htmFirst.pid);
-
-  // 2) annotate: true surface across all valid placeholder shapes (bare, wrapped legacy script, explicit REVIEW_ANNOTATE, absent </body>)
   const shapes = [
     ['bare-bridge-head', `<!doctype html><html><head>\n${BRIDGE_PLACEHOLDER}\n</head><body><h1>Shape 1</h1></body></html>\n`],
-    ['both-bare', `<!doctype html><html><body><h1>Shape 2</h1>\n${BRIDGE_PLACEHOLDER}\n{{REVIEW_ANNOTATE}}\n</body></html>\n`],
+    ['both-bare', `<!doctype html><html><body><h1>Shape 2</h1>\n${BRIDGE_PLACEHOLDER}\n<script>window.Example = 1</script>\n</body></html>\n`],
     ['no-close-body', '<!doctype html><html><h1>Shape 3 without body close</h1>'],
     ['legacy-src-wrapped', '<!doctype html><html><body><h1>Shape 4</h1><script src="{{REVIEW_BRIDGE}}"></script></body></html>'],
     ['legacy-inline-wrapped', '<!doctype html><html><body><h1>Shape 5</h1><script>{{REVIEW_BRIDGE}}</script></body></html>'],
@@ -200,7 +153,6 @@ test('consecutive open/alive calls on open-artifact static HTML and annotate:tru
       project_root: '.',
       dir: '.',
       entry: 'index.html',
-      annotate: true,
       watch: ['index.html', 'companion.html'],
       wake: { mode: 'steer', text: 'done' },
       capabilities: [],
@@ -294,71 +246,6 @@ test('openReview and CLI open --no-open share single platform launchBrowser beha
 test('validateSurface rejects out-of-bounds surface dir', (t) => {
   const surface = makeProject(t, 'outside', { bad: true });
   assert.throws(() => validateSurface(surface), /不合规/);
-});
-
-test('open-artifact.mjs resolves watch, entry, feedback, and draft relative to surface output directory when --out differs from entry directory', async (t) => {
-  const OPEN_ARTIFACT = fileURLToPath(new URL('../scripts/open-artifact.mjs', import.meta.url));
-  const project = mkdtempSync(join(tmpdir(), 'open-artifact-split-dir-'));
-  t.after(() => rmSync(project, { recursive: true, force: true }));
-
-  const htmlDir = join(project, 'dist');
-  mkdirSync(htmlDir, { recursive: true });
-  const entryHtml = join(htmlDir, 'report.html');
-  writeFileSync(entryHtml, '<!doctype html><html><head><title>分目录产物</title></head><body><h1>正文</h1></body></html>\n', 'utf8');
-
-  // 1) Explicit --dir ../dist --project-root .. into a non-existent subdirectory --out <project>/.review/review-surface.json
-  const outDir = join(project, '.review');
-  const outSurface1 = join(outDir, 'review-surface.json');
-  const run1 = spawnSync(
-    process.execPath,
-    [OPEN_ARTIFACT, '--entry', entryHtml, '--out', outSurface1, '--dir', '../dist', '--project-root', '..', '--json'],
-    { encoding: 'utf8' },
-  );
-  assert.equal(run1.status, 0, run1.stderr + run1.stdout);
-  const res1 = JSON.parse(run1.stdout);
-  assert.equal(res1.ok, true);
-  assert.equal(res1.surface, outSurface1);
-  assert.equal(res1.feedback, join(outDir, 'annotations.json'));
-  assert.equal(res1.draft, join(outDir, 'annotations-draft.json'));
-
-  const doc1 = JSON.parse(readFileSync(outSurface1, 'utf8'));
-  assert.deepEqual(doc1.watch, ['../dist/report.html']);
-  assert.equal(doc1.entry, 'report.html');
-  assert.equal(validateSurface(outSurface1), true);
-
-  // Verify live host serves it, writes feedback into outDir, and reuses on second open
-  const host1 = await openReview(outSurface1, 0, false);
-  t.after(() => stopHost(host1));
-  assert.equal(host1.feedback_path, join(outDir, 'annotations.json'));
-  const host1Again = await openReview(outSurface1, 0, false);
-  assert.equal(host1Again.reused, true);
-  assert.equal(host1Again.pid, host1.pid);
-
-  // 2) Omitting --dir and --project-root when --out is in a separate subdirectory auto-derives valid relative paths
-  const outSurface2 = join(project, '.review-auto', 'review-surface.json');
-  const run2 = spawnSync(
-    process.execPath,
-    [OPEN_ARTIFACT, '--entry', entryHtml, '--out', outSurface2, '--json'],
-    { encoding: 'utf8' },
-  );
-  assert.equal(run2.status, 0, run2.stderr + run2.stdout);
-  const res2 = JSON.parse(run2.stdout);
-  assert.equal(res2.feedback, join(project, '.review-auto', 'annotations.json'));
-  assert.equal(res2.draft, join(project, '.review-auto', 'annotations-draft.json'));
-  assert.equal(validateSurface(outSurface2), true);
-
-  // 3) Ancestor --dir .. where entry lives in a subdirectory (dist/report.html)
-  const outSurface3 = join(outDir, 'ancestor-dir-surface.json');
-  const run3 = spawnSync(
-    process.execPath,
-    [OPEN_ARTIFACT, '--entry', entryHtml, '--out', outSurface3, '--dir', '..', '--project-root', '..', '--json'],
-    { encoding: 'utf8' },
-  );
-  assert.equal(run3.status, 0, run3.stderr + run3.stdout);
-  const doc3 = JSON.parse(readFileSync(outSurface3, 'utf8'));
-  assert.equal(doc3.entry, 'dist/report.html');
-  assert.deepEqual(doc3.watch, ['../dist/report.html']);
-  assert.equal(validateSurface(outSurface3), true);
 });
 
 test('headless or missing browser launcher degrades gracefully to opened:false with accessible URL and never crashes serve-review.mjs', async (t) => {
@@ -459,4 +346,60 @@ test('headless or missing browser launcher degrades gracefully to opened:false w
   assert.equal(startOpenRes.status, 0, `CLI start --open in headless env must exit 0: ${startOpenRes.stderr}\n${startOpenRes.stdout}`);
   assert.equal(startOpenState.opened, false);
   assert.equal((await fetch(startOpenState.url)).status, 200);
+});
+
+test('host only supplies the bridge, including for legacy extension flags', async () => {
+  const { renderLocalHtmlBytes } = await import('../scripts/review-host.mjs')
+  const html = '<body>\n{{REVIEW_BRIDGE}}\n<script>window.Example = 1</script></body>'
+  const page = String(renderLocalHtmlBytes(html, { annotate: true }))
+  assert.match(page, /__review\/bridge.js/)
+  assert.match(page, /window.Example = 1/)
+  assert.doesNotMatch(page, /ReviewAnnotate/)
+})
+
+function startWithPreload(surface, script, options) {
+  const path = join(surface, '..', 'startup.cjs');
+  writeFileSync(path, script);
+  const previous = process.env.NODE_OPTIONS;
+  try {
+    process.env.NODE_OPTIONS = '--require ' + JSON.stringify(path);
+    return startHost(surface, 0, options);
+  } finally {
+    if (previous === undefined) delete process.env.NODE_OPTIONS;
+    else process.env.NODE_OPTIONS = previous;
+  }
+}
+
+test('startup handshake survives log fallback disconnecting before the ready frame completes', async t => {
+  const surface = makeProject(t, 'disconnect');
+  const state = await startWithPreload(surface, `
+    const send = process.send.bind(process);
+    process.send = (...args) => process.once('disconnect', () => {
+      send(...args);
+      setImmediate(() => console.log('late frame attempted'));
+    });
+  `);
+  t.after(() => stopHost(state));
+  for (let i = 0; i < 100 && !readFileSync(state.log, 'utf8').includes('late frame attempted'); i++) await sleep(20);
+  const log = readFileSync(state.log, 'utf8');
+  assert.match(log, /late frame attempted/);
+  assert.doesNotMatch(log, /uncaughtException/);
+  assert.equal((await hostAlive(surface))?.pid, state.pid);
+});
+
+test('startup deadline discards foreign PID reports and reaps the stalled child', async t => {
+  const surface = makeProject(t, 'deadline');
+  const marker = join(surface, '..', 'child.pid');
+  const childPid = () => Number(readFileSync(marker, 'utf8'));
+  t.after(() => {
+    if (existsSync(marker) && pidAlive(childPid())) process.kill(childPid(), 'SIGKILL');
+  });
+  await assert.rejects(startWithPreload(surface, `
+    require('node:fs').writeFileSync(${JSON.stringify(marker)}, String(process.pid));
+    const stale = { type: 'ready', pid: process.ppid, port: 12345, url: 'http://127.0.0.1:12345/index.html' };
+    console.log(JSON.stringify(stale));
+    process.send(stale);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
+  `, { startupTimeoutMs: 1500 }), /没有自证/);
+  assert.equal(pidAlive(childPid()), false);
 });

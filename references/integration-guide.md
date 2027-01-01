@@ -6,7 +6,7 @@
 
 ```text
 有插件：  DSH 侧栏宿主 → iframe 承载页面 → postMessage → 落盘 + 唤醒对话
-无插件：  本地浏览器宿主 + 后台 wait → 同一份页面（通信桥自动切 fetch）→ 落盘 + 自动唤醒原对话
+无插件：  本地浏览器宿主 + 原对话主动投递 → 同一份页面（通信桥自动切 fetch）→ 落盘 + 自动唤醒原对话
 ```
 
 | 归 Skill / 页面 | 归`审阅宿主（Review Host）`（DSH 侧栏 / 本地宿主） |
@@ -27,15 +27,17 @@
    - 牢记两套路径基准：页面内资产引用与 `entry` 相对 `dir`；`review-surface.json` 声明的 `feedback`、`draft`、`watch` 均相对 `review-surface.json` 所在目录。
 3. **过门禁校验并启动宿主**：
    - 运行 `node "<R>/scripts/validate-surface.mjs" <surface.json> --text`，确保 0 error 后再挂载。
-   - 有 DSH 侧栏时调用 `review_open({ surface })`；无 DSH 时运行 `node "<R>/scripts/review-host.mjs" open <surface.json>` 打开浏览器，并在后台挂载 `node "<R>/scripts/review-host.mjs" wait <surface.json>` 接收提交唤醒。
+   - 按 [桌面启动步骤](../SKILL.md) 打开。使用 queue。旧声明中的 steer 仅作读取兼容。
 4. **通过通信桥收发数据与事件**：
    ```js
    const review = await ReviewBridge.connect();
-   await review.write(payload, { submissionId });  // 正式提交（可选外层信封 submissionId 供宿主去重，绝不写进反馈文件）
+   const submissionId = crypto.randomUUID(); // 每次正式提交前生成并留存，重试复用
+   await review.write(payload, { submissionId });  // 正式提交（使用稳定的外层 submissionId 供宿主去重，绝不写进反馈文件）
    await review.draft(payload);                    // 草稿（刷新可恢复，不视作提交；卸载冲刷可传 { keepalive: true }）
    const saved = await review.draftRead();         // 读回草稿
    await review.command({ op: 'save', ... });      // 可选受限命令通道（需声明 capabilities: ["command"]）
-   await review.wake({ unit: 'page-03', submissionId }); // 唤醒当前对话（可传 text 覆盖模板，可选 submissionId 与 write 配对）
+   await review.wake({ unit: 'page-03', submissionId }); // 请求原对话处理，与 write 配对
+   const status = await review.receipt(submissionId);
    const url = await review.asset('shots/p03.png', { v: 'v2' });
    const txt = await review.readText('state.json');
    review.on('baseline', () => { ... });           // 粘性事件：监听基准建立完成（晚订阅也会补发）
@@ -47,6 +49,10 @@
 ---
 
 ## 三、多面共处、诚实降级与审阅面形态
+
+### 绑定对话的备用等待通道
+
+主动投递不可用时，在启动宿主的原桌面对话环境运行 `review-host.mjs wait <surface>`。等待者须匹配宿主、原对话和审阅面，`--session` 不能代替桌面身份。每次等待只接收一批。按 `wake.message` 的指引凭 `wake.requestId` 认领和回报，读取 `wake.notice` 指向的请求。若有快照，`feedback_path` 指向该批快照。等待者确认收件后页面显示已排队，处理状态另查回执。无匹配等待者时仅保存，未绑定页面沿用原有等待方式。
 
 ### 多个审阅面与多对话隔离（宿主语义）
 
@@ -75,3 +81,11 @@
 | 整体一次 + 可选逐单位 | 声明 | 同时提供整体意见入口与逐单位入口，允许不选具体单位直接提交整体反馈 |
 | 在页面上做选项挑选 | 视下游消费 | 结果仅为文字决定时可直接 `wake`；结果需供脚本消费时声明 `feedback` 落盘工件 |
 | 简单几选一或需多轮追问协商 | 不接入 | 留在对话中确认，避免用静态表单截断多轮讨论 |
+
+## 投递和处理回执
+
+在提交前冻结内容并保存提交号。已持久化业务任务也可直接唤醒，必须带可唯一定位业务批次的标识。轮询 `review.receipt(submissionId)` 时根据原始 state 呈现状态。saved 只证明持久化，queued 证明入队，processing 表示已开始，completed 和 failed 为业务终态。accepted-unverified 或 unknown 显示等待确认。仅对明确未投递的 undelivered 或仍未投递的 saved 提供手动 `review.retry(submissionId)`，禁止自动切换通道补发。
+
+DSH 在原对话调用 `review_receipt({requestId, state})`，省略 state 则查询。由 Dock 校验会话并写回，无需提升工作区权限。其他桌面通过 `node scripts/review-host.mjs receipt <requestId>` 在原 Agent 查询，附加 `--result processing|completed|failed` 登记处理证据。回执关联由宿主生成，网页不能指定原对话。批次数据留在用户本机的私有状态目录中，不进入项目版本库。删除旧批次前确认已完成且不再需要重试。
+
+第三方宿主可从 `scripts/lib/feedback.mjs` 导入 `createFeedback`，提供可信 origin（host、thread）、规范 surface 路径和异步 deliver 回调。回调接收稳定 requestId、通知 message 和不可变 snapshot 引用，仅返回可以核实的投递状态。宿主自身负责呈现和身份验证，不要从网页解析路由目标。

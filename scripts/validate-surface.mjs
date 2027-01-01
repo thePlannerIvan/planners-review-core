@@ -66,9 +66,6 @@ export function validateSurfaceFile(file) {
     } else if (!isBlank(doc.wake)) {
       err('wake_shape', 'wake 必须是 { mode, text }');
     }
-    if (doc.annotate !== undefined && typeof doc.annotate !== 'boolean') {
-      err('annotate_shape', `annotate 只能是 true / false，实际 ${JSON.stringify(doc.annotate)}`);
-    }
     const KNOWN_CAPABILITIES = ['asset-upload', 'draft', 'command'];
     if (doc.command_backend !== undefined
         && (typeof doc.command_backend !== 'string' || !/^[a-z0-9-]+\/[0-9]+$/.test(doc.command_backend))) {
@@ -129,21 +126,6 @@ export function validateSurfaceFile(file) {
             err('bridge_placeholder_not_bare',
               `{{REVIEW_BRIDGE}} 必须裸着独占一行（现在长这样：${where}）。宿主会把这个标记原地换成整段标签，`
               + '放进 src="" 里或 <script> 里都会把标签撑破。正确写法就是单独一行：{{REVIEW_BRIDGE}}');
-          }
-
-          // 2a) 批注层：`annotate: true` 时宿主内联 assets/annotate/annotate.js。
-          if (doc.annotate === true) {
-            const ANNOTATE_MARK = '{{REVIEW_ANNOTATE}}';
-            const annotateHits = entryHtml.split(ANNOTATE_MARK).length - 1;
-            if (annotateHits > 1) {
-              err('annotate_placeholder_multiple', `{{REVIEW_ANNOTATE}} 出现了 ${annotateHits} 次 —— 只能有一个`);
-            } else if (annotateHits === 1 && !entryHtml.split('\n').some((line) => line.trim() === ANNOTATE_MARK)) {
-              err('annotate_placeholder_not_bare',
-                '{{REVIEW_ANNOTATE}} 必须裸着独占一行 —— 宿主原地换成整段 <script>，放进标签里会把它撑破');
-            }
-          } else if (entryHtml.includes('{{REVIEW_ANNOTATE}}')) {
-            warn('annotate_placeholder_without_flag',
-              'entry 里有 {{REVIEW_ANNOTATE}} 但 surface 没写 "annotate": true —— 宿主不会注入批注层，标记会原样留在页面上');
           }
         }
       }

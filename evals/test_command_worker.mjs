@@ -225,6 +225,7 @@ process.stdout.write(JSON.stringify({ ok: true, pid: process.pid, argv: process.
   await withEnv({ PLANNERS_REVIEW_SKILL_ROOTS: workerBackend.root }, async () => {
     mod.invalidateBackendManifestCache();
     const surfaceA = {
+      origin: {thread:"thread-A",host:"dsh"},
       file: join(tree1.dirA, 'surface.json'),
       base: tree1.dirA,
       dir: tree1.dirA,
@@ -256,6 +257,7 @@ process.stdout.write(JSON.stringify({ ok: true, pid: process.pid, argv: process.
     assert.equal(r1.env.PLANNERS_SURFACE_DIR, tree1.dirA);
     assert.equal(r1.env.PLANNERS_SURFACE_FILE, surfaceA.file);
     assert.equal(r1.env.PLANNERS_REVIEW_HOST, 'dsh');
+    assert.equal(r1.env.PLANNERS_ORIGIN_THREAD,"thread-A");
 
     // Concurrent + sequential calls on same (backendId, projectRoot, browser) reuse exact same PID,
     // even when different surfaces under the same projectRoot supply different env fields.
@@ -270,6 +272,7 @@ process.stdout.write(JSON.stringify({ ok: true, pid: process.pid, argv: process.
     assert.equal(r2.env.PLANNERS_SURFACE_DIR, tree1.dirA);
     assert.equal(r3.env.PLANNERS_SURFACE_DIR, tree1.dirB);
     assert.equal(r3.env.PLANNERS_REVIEW_HOST, 'local');
+    assert.equal(r3.env.PLANNERS_ORIGIN_THREAD,"");
 
     // Domain ok:false receipt passes through intact without crashing the worker.
     const conflict = await mod.runBrowserCommand(surfaceA, { route: 'save', operation_id: 'op_1', fixture_mode: 'conflict' });

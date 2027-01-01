@@ -696,7 +696,6 @@ test('P3-PidReuseSafety: stopHost verifies serve-review.mjs + surface identity b
 test('P3-StartupSpeedup: validateSurfaceFile works in-process matching CLI, and startHost uses IPC handshake with detached daemon survival', async (t) => {
   const VALIDATOR = join(CORE, 'scripts', 'validate-surface.mjs');
   const HOST_CLI = join(CORE, 'scripts', 'review-host.mjs');
-  const OPEN_ARTIFACT = join(CORE, 'scripts', 'open-artifact.mjs');
 
   // 1) Importing validate-surface.mjs must NOT exit and must export validateSurfaceFile
   const validatorMod = await import('../scripts/validate-surface.mjs');
@@ -726,7 +725,7 @@ test('P3-StartupSpeedup: validateSurfaceFile works in-process matching CLI, and 
   assert.match(textRun.stdout, /合规/);
 
   // 2) No script spawns validate-surface.mjs as a subprocess anymore
-  for (const scriptPath of [HOST_CLI, HOST_SCRIPT, OPEN_ARTIFACT]) {
+  for (const scriptPath of [HOST_CLI, HOST_SCRIPT]) {
     const src = readFileSync(scriptPath, 'utf8');
     assert.doesNotMatch(src, /spawnSync\([^)]*VALIDAT/i, `${scriptPath} must call validateSurfaceFile in-process instead of spawning Node`);
   }

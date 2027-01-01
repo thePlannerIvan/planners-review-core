@@ -51,8 +51,15 @@ import { formatValidationText, validateSurfaceFile } from './validate-surface.mj
 
 export const CONTRACT_VERSION = 'review-surface/2.0.0';
 export const BRIDGE_PLACEHOLDER = '{{REVIEW_BRIDGE}}';
-export const ANNOTATE_PLACEHOLDER = '{{REVIEW_ANNOTATE}}';
 export const LOCAL_BRIDGE_BLOCK = '<script>window.__REVIEW_BASE__="/"</script>\n<script src="/__review/bridge.js"></script>';
+import {bindingKey, createFeedback, feedbackRoot, reportBatch} from './lib/feedback.mjs';
+import {desktopOrigin} from './lib/desktop.mjs';
+
+function originDir(surface) {
+  const origin = process.env.PLANNERS_REVIEW_BIND === '1' && desktopOrigin();
+  return origin ? join(feedbackRoot(),'hosts',bindingKey(origin,surface)) : null;
+}
+
 export const HOST_STATE_NAME = 'review_host.json';
 export const HOST_LOG_NAME = 'review_host.log';
 export const WAKE_LOG_NAME = 'wake-log.jsonl';
@@ -64,29 +71,12 @@ export const DEFAULT_WAITER_FALLBACK_MS = 5000;
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SERVE_SCRIPT = resolve(HERE, 'serve-review.mjs');
-const ANNOTATE_ASSET_PATH = resolve(HERE, '..', 'assets', 'annotate', 'annotate.js');
-
-let cachedAnnotateBlock = null;
-function readEscapedAnnotateBlock() {
-  const st = statSync(ANNOTATE_ASSET_PATH);
-  if (cachedAnnotateBlock && cachedAnnotateBlock.mtimeMs === st.mtimeMs && cachedAnnotateBlock.size === st.size) {
-    return cachedAnnotateBlock.block;
-  }
-  const escaped = readFileSync(ANNOTATE_ASSET_PATH, 'utf8').replaceAll('</script', '<\\/script');
-  const block = `<script>\n${escaped}\n</script>`;
-  cachedAnnotateBlock = { mtimeMs: st.mtimeMs, size: st.size, block };
-  return block;
-}
-
 /**
- * 与 `serve-review.mjs` 完全同构的 HTML 注入变换（通信桥 + 可选网页批注层）。
+ * 与 `serve-review.mjs` 完全同构的 HTML 注入变换（通信桥）。
  * 供本地宿主响应与存活校验共用，消除注入后字节不等导致的误判重复起服。
  */
-export function renderLocalHtmlBytes(rawHtml, { annotate = false } = {}) {
-  let html = injectBlock(String(rawHtml), BRIDGE_PLACEHOLDER, LOCAL_BRIDGE_BLOCK);
-  if (annotate) {
-    html = injectBlock(html, ANNOTATE_PLACEHOLDER, readEscapedAnnotateBlock());
-  }
+export function renderLocalHtmlBytes(rawHtml) {
+  const html = injectBlock(String(rawHtml), BRIDGE_PLACEHOLDER, LOCAL_BRIDGE_BLOCK);
   return Buffer.from(html, 'utf8');
 }
 
@@ -124,7 +114,6 @@ export function surfacePaths(surface) {
     dir,
     projectRoot: resolve(base, text(doc.project_root) || '.'),
     entry: resolve(dir, text(doc.entry)),
-    annotate: doc.annotate === true,
     feedback,
     watch: (Array.isArray(doc.watch) ? doc.watch : []).map((rel) => resolve(base, text(rel))),
     wakeLog,
@@ -133,7 +122,7 @@ export function surfacePaths(surface) {
 }
 
 export function hostStatePath(surface) {
-  return resolve(dirname(resolve(surface)), HOST_STATE_NAME);
+  return resolve(originDir(surface) || dirname(resolve(surface)), HOST_STATE_NAME);
 }
 
 export function waiterStatePath(surface) {
@@ -196,7 +185,7 @@ export function pidAlive(pid) {
  * 反面教材：把"标记该被换成什么"写死在自己这边，宿主一改注入形态判据就**静默**永远为假
  * —— 活着的宿主被判成死的，没有报错，只是每次开审阅多起一个进程。实测踩到过。
  */
-export function servedEntryIsOurs(entry, served, options = {}) {
+export function servedEntryIsOurs(entry, served, { strict = false } = {}) {
   let disk;
   try {
     disk = readFileSync(entry, 'utf8');
@@ -204,13 +193,8 @@ export function servedEntryIsOurs(entry, served, options = {}) {
     return false;
   }
   const body = Buffer.isBuffer(served) ? served : Buffer.from(served);
-  if (options && typeof options.annotate === 'boolean') {
-    return body.equals(renderLocalHtmlBytes(disk, { annotate: options.annotate }));
-  }
-  if (body.equals(renderLocalHtmlBytes(disk, { annotate: false }))
-      || body.equals(renderLocalHtmlBytes(disk, { annotate: true }))) {
-    return true;
-  }
+  const matches = body.equals(renderLocalHtmlBytes(disk));
+  if (strict || matches) return matches;
   const at = disk.indexOf(BRIDGE_PLACEHOLDER);
   if (at >= 0) {
     const head = Buffer.from(disk.slice(0, at), 'utf8');
@@ -251,7 +235,7 @@ export async function servesThisProject(paths, url) {
       const { status, bytes } = await getBytes(`${origin}/${encodedRel}`);
       if (status !== 200) return false;
       const expected = mimeForPath(landed.target).startsWith('text/html')
-        ? renderLocalHtmlBytes(readFileSync(landed.target, 'utf8'), { annotate: paths.annotate === true })
+        ? renderLocalHtmlBytes(readFileSync(landed.target, 'utf8'))
         : readFileSync(landed.target);
       if (!bytes.equals(expected)) return false;
     } catch {
@@ -279,7 +263,7 @@ export async function hostAlive(surface, state = undefined) {
   } catch {
     return null;
   }
-  if (!servedEntryIsOurs(paths.entry, page, { annotate: paths.annotate === true })) return null;
+  if (!servedEntryIsOurs(paths.entry, page, { strict: true })) return null;
   return (await servesThisProject(paths, url)) ? saved : null;
 }
 
@@ -339,9 +323,9 @@ function logTail(log, chars = 600) {
  * 优先走 Node IPC 首帧就绪握手（省去 100ms 轮询延迟），收到后立即 `disconnect()` + `unref()`
  * 保持后台守护进程独立存活；非 IPC 场景优雅回退到读日志自证。
  */
-export async function startHost(surface, port = 0) {
+export async function startHost(surface, port = 0, { startupTimeoutMs = 30000 } = {}) {
   const paths = surfacePaths(surface);
-  const log = resolve(paths.base, HOST_LOG_NAME);
+  const log = resolve(originDir(surface) || paths.base, HOST_LOG_NAME);
   mkdirSync(dirname(log), { recursive: true });
   if (existsSync(log)) unlinkSync(log);
   const fd = openSync(log, 'w');
@@ -373,7 +357,7 @@ export async function startHost(surface, port = 0) {
     };
 
     const succeed = (info) => {
-      if (settled) return;
+      if (settled || info.pid !== child.pid || !child.pid) return;
       settled = true;
       cleanup();
       resolveReady(info);
@@ -389,7 +373,7 @@ export async function startHost(surface, port = 0) {
     const onMessage = (msg) => {
       if (msg && typeof msg === 'object' && msg.type === 'ready' && msg.url) {
         succeed({
-          pid: msg.pid || child.pid,
+          pid: msg.pid,
           port: Number.isInteger(msg.port) && msg.port > 0 ? msg.port : portOf(msg.url),
           url: String(msg.url),
         });
@@ -419,7 +403,7 @@ export async function startHost(surface, port = 0) {
         const report = startupReport(readFileSync(log, 'utf8'));
         if (report && report.url) {
           succeed({
-            pid: report.pid || child.pid,
+            pid: report.pid,
             port: portOf(report.url),
             url: String(report.url),
           });
@@ -429,8 +413,17 @@ export async function startHost(surface, port = 0) {
     pollTimer.unref?.();
 
     timeoutTimer = setTimeout(() => {
-      fail(new Error('审阅宿主起来了但没有自证（日志里没有带 url 的启动报告）：' + log));
-    }, 8000);
+      if (settled) return;
+      // Never detach an unconfirmed host. Kill only our own unreaped child,
+      // never a PID obtained from the shared startup log.
+      settled = true;
+      const error = new Error('审阅宿主启动超时，没有自证；日志：' + log);
+      cleanup();
+      child.ref();
+      child.once('exit', () => rejectReady(error));
+      child.once('error', rejectReady);
+      if (!child.kill('SIGKILL')) rejectReady(error);
+    }, startupTimeoutMs);
     timeoutTimer.unref?.();
   });
 
@@ -671,11 +664,13 @@ export async function openReview(surface, port = 0, openBrowser = true) {
   const started = live === null;
   const state = started ? await startHost(paths.surface, port) : live;
   const build = await queryHostBuildStatus(state.url);
-  const opened = openBrowser ? launchBrowser(state.url) : false;
+  const origin = originDir(surface) && desktopOrigin();
+  const opened = openBrowser && origin?.host !== 'codex' ? launchBrowser(state.url) : false;
   return {
     ...state,
     started,
     reused: !started,
+    ...(origin ? {presentation: origin.host==='codex'?'in-app-browser':'browser', bound:true} : {}),
     opened,
     surface: String(paths.surface),
     path: state.url,
@@ -964,8 +959,11 @@ export async function waitForWake(surface, {
 } = {}) {
   const paths = surfacePaths(surface);
   validateSurface(paths.surface);
-  const envSession = (process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim() || null;
+  const origin = desktopOrigin();
+  const envSession = origin?.thread || (process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim() || null;
   const activeSession = (sessionId && String(sessionId).trim()) || envSession;
+  const inbox = origin && origin.thread === activeSession
+    ? createFeedback({origin, surface:paths.surface}) : null;
   const safeTtlMs = Number.isFinite(ttlMs) && ttlMs >= 100 ? Number(ttlMs) : DEFAULT_WAITER_TTL_MS;
   const safeFallbackMs = Number.isFinite(fallbackMs) && fallbackMs >= 50 ? Number(fallbackMs) : DEFAULT_WAITER_FALLBACK_MS;
   const heartbeatMs = Math.min(DEFAULT_WAITER_HEARTBEAT_MS, Math.max(40, Math.floor(safeTtlMs / 2)));
@@ -973,7 +971,7 @@ export async function waitForWake(surface, {
   const wakeDir = dirname(paths.wakeLog);
   mkdirSync(wakeDir, { recursive: true });
   const waiterFile = paths.waiter;
-  const wakeCursor = createWakeLogCursor(paths.wakeLog);
+  const wakeCursor = inbox ? null : createWakeLogCursor(paths.wakeLog);
   const waiterId = randomUUID();
   const startedMs = Date.now();
   const startedIso = new Date(startedMs).toISOString();
@@ -1040,9 +1038,20 @@ export async function waitForWake(surface, {
           recheckQueued = false;
           if (finished) return;
           if (!ensureOwnLease()) return;
+          const wake = inbox && withWaiterLockSync(waiterFile, () => {
+            const current = readWaiterStatus(surface, {waiterFile});
+            if (current.online && current.lease.waiter_id === waiterId) return inbox.receive(waiterId);
+          });
+          if (wake) {
+            finish({ok:true, event:'wake', session_id:activeSession,
+              surface:String(paths.surface), feedback_path:wake.snapshot, wake});
+            return;
+          }
+          // Bound waiters use the shared log only as a signal to check their private mailbox.
+          if (inbox) return;
           const entries = scanWakeLog(paths.wakeLog, wakeCursor);
           for (const entry of entries) {
-            if (entry && entry.kind === 'wake') {
+            if (entry && entry.kind === 'wake' && (!entry.waiter_id || entry.waiter_id === waiterId)) {
               finish({
                 ok: true,
                 event: 'wake',
@@ -1093,6 +1102,7 @@ export async function waitForWake(surface, {
 
     registerWaiterLease(waiterFile, {
       contract: WAITER_CONTRACT,
+      ...(inbox ? {binding:inbox.binding} : {}),
       waiter_id: waiterId,
       session_id: activeSession,
       pid: process.pid,
@@ -1140,7 +1150,8 @@ const USAGE = [
   '  alive <surface> [--state <path>|-] 那个宿主还活着吗',
   '  start <surface> [--port N] [--open]  起一个无插件宿主（默认不开浏览器）',
   '  stop <surface> | --state <path>|-  停干净（SIGTERM → SIGKILL）',
-  '  open <surface> [--port N] [--no-open]  起/复用并**打开浏览器**（--no-open 关掉）',
+  '  receipt <requestId> [--result processing|completed|failed]  查询或报告本批处理状态',
+  '  open <surface> [--bind-origin] [--port N] [--no-open]  起/复用并**打开浏览器**（--no-open 关掉）',
   '  wait <surface> [--session ID] [--timeout MS]  后台监听唤醒事件（fs.watch + 心跳）',
   '  preempt <surface> [--by dsh] [--session ID]   接管并通知在等这面的后台 wait 退出',
   '',
@@ -1192,11 +1203,17 @@ function parseIntFlag(name, raw, { min = 0 } = {}) {
 
 async function main(argv) {
   const args = parseArgs(argv);
+  if (args['bind-origin'] === true) process.env.PLANNERS_REVIEW_BIND = '1';
   const command = args._[0];
   const surface = args._[1];
   const stdinDoc = () => JSON.parse(readStdin());
 
   switch (command) {
+    case 'receipt': {
+      if ('dsh-session' in args) throw Error('DSH 请使用原对话的 review_receipt 工具');
+      const origin = desktopOrigin();
+      return reportBatch({origin,requestId:surface,state:args.result});
+    }
     case 'write': {
       const doc = args.doc !== undefined && args.doc !== '-' && args.doc !== true
         ? JSON.parse(readFileSync(resolve(args.doc), 'utf8'))

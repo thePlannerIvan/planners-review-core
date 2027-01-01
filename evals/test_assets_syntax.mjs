@@ -31,7 +31,7 @@ function walk(dir, found = []) {
 
 test('浏览器脚本逐个过 node --check', () => {
   const files = walk(join(ROOT, 'assets'));
-  assert.ok(files.length >= 2, `assets 下应有一批脚本，实际找到 ${files.length} 个`);
+  assert.ok(files.includes(join(ROOT, 'assets', 'review-bridge.js')), 'missing bridge script');
   const broken = [];
   for (const file of files) {
     try {

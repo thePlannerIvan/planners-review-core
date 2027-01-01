@@ -232,3 +232,8 @@ test('serve-review records optional submission_id on kind:wake entries in wake-l
   assert.equal(wakeRows[1].submission_id, 'wake-batch-1');
   assert.equal(wakeRows[2].submission_id, 'wake-hdr-2');
 });
+
+test('standalone HTTP surfaces cannot claim an origin binding',async ()=>{
+  const {review}=await connectHttpBridge();
+  assert.equal(review.originBound,false);
+});
