@@ -103,7 +103,28 @@
     };
   }
 
+  function withDeliveryRecovery(api) {
+    // Reading an uncertain receipt must never turn into a send on the same click.
+    api.deliveryAction = function (state) {
+      if (state === 'completed' || state === 'failed') return null;
+      return state === 'undelivered' && !api.staleHost ? 'retry' : 'check';
+    };
+    api.recoverDelivery = async function (id, previousState) {
+      var unknown = { submissionId: id, state: 'unknown' };
+      try {
+        var result = await api.receipt(id);
+        if (!result || result.submissionId !== id) return unknown;
+        if (api.deliveryAction(previousState) === 'retry' && result.state === 'undelivered') {
+          result = await api.retry(id);
+        }
+        return result && result.submissionId === id ? result : unknown;
+      } catch { return unknown; }
+    };
+    return api;
+  }
+
   function withThemeProperty(api, theme, stale) {
+    withDeliveryRecovery(api);
     Object.defineProperty(api, 'theme', {
       enumerable: true,
       get: function () { return theme.get(); }
@@ -442,6 +463,12 @@
           }
           return assetCache[key];
         },
+        writeSnapshot: function (payload, opts) {
+          if (stale.isActive()) { stale.renderBanner(); return Promise.reject(stale.makeError()); }
+          if (capabilities.indexOf('writeSnapshot') < 0 || !opts || typeof opts.submissionId !== 'string' || !opts.submissionId.trim())
+            return Promise.reject(new Error('宿主未启用独立快照或缺少批次号'));
+          return call('writeSnapshot', payload, opts);
+        },
         write: function (payload, opts) {
           if (stale.isActive()) { stale.renderBanner(); return Promise.reject(stale.makeError()); }
           return call('write', payload, opts);
@@ -609,6 +636,12 @@
         if (extra && extra.v) url += '?v=' + encodeURIComponent(String(extra.v));
         return Promise.resolve(url);
       },
+      writeSnapshot: function (payload, opts) {
+        if (stale.isActive()) { stale.renderBanner(); return Promise.reject(stale.makeError()); }
+        if (capabilities.indexOf('writeSnapshot') < 0 || !opts || typeof opts.submissionId !== 'string' || !opts.submissionId.trim())
+          return Promise.reject(new Error('宿主未启用独立快照或缺少批次号'));
+        return post('write-snapshot', payload, false, { 'X-Review-Submission-Id': opts.submissionId.trim() });
+      },
       write: function (payload, opts) {
         if (stale.isActive()) { stale.renderBanner(); return Promise.reject(stale.makeError()); }
         var sid = opts && typeof opts.submissionId === 'string' ? opts.submissionId.trim() : '';
@@ -686,5 +719,6 @@
     }, theme, stale); });
   }
 
-  window.ReviewBridge = { connect: connect, VERSION: VERSION };
+  if (typeof window === 'undefined') module.exports = { withDeliveryRecovery };
+  else window.ReviewBridge = { connect: connect, VERSION: VERSION };
 })();

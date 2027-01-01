@@ -13,7 +13,15 @@
 
 独立 HTML 网页批注由 [Planners Annotate](https://github.com/thePlannerIvan/planners-annotate) 提供。旧批注面请用原件重建，沿用原反馈和草稿路径。普通审阅面无需安装批注组件。
 
+## 清理已完成的反馈快照
+
+在 Core 目录运行 `node scripts/review-host.mjs archive`，预览本机当前用户所有对话中已完成满 30 天的批次及快照字节数。用 `--days N` 调整保留天数，0 包含刚完成的批次。确认后给同一命令加 `--apply`，按执行时的状态重新筛选，永久删除符合条件的快照正文。异常记录见 `skipped`。
+
+清理保留内容摘要、原通知、认领记录、回执和排队日志。同号重交仍会校验内容。失败或未完成的批次、项目文件和草稿保持原样。
+
 ## 安装
+
+以下命令安装稳定版。试用独立网页批注请按 [Annotate 安装说明](https://github.com/thePlannerIvan/planners-annotate#安装与使用) 在隔离目录安装配套开发版 Core。
 
 > 请在当前项目用 npx skills add 从 github.com/thePlannerIvan 下的同名仓库安装 planners-review-core，确认助手能读取每个 SKILL.md。
 

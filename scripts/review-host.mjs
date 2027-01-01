@@ -52,7 +52,7 @@ import { formatValidationText, validateSurfaceFile } from './validate-surface.mj
 export const CONTRACT_VERSION = 'review-surface/2.0.0';
 export const BRIDGE_PLACEHOLDER = '{{REVIEW_BRIDGE}}';
 export const LOCAL_BRIDGE_BLOCK = '<script>window.__REVIEW_BASE__="/"</script>\n<script src="/__review/bridge.js"></script>';
-import {bindingKey, createFeedback, feedbackRoot, reportBatch} from './lib/feedback.mjs';
+import {archiveFeedback, bindingKey, createFeedback, feedbackRoot, reportBatch} from './lib/feedback.mjs';
 import {desktopOrigin} from './lib/desktop.mjs';
 
 function originDir(surface) {
@@ -1150,6 +1150,7 @@ const USAGE = [
   '  alive <surface> [--state <path>|-] 那个宿主还活着吗',
   '  start <surface> [--port N] [--open]  起一个无插件宿主（默认不开浏览器）',
   '  stop <surface> | --state <path>|-  停干净（SIGTERM → SIGKILL）',
+  '  archive [--days N] [--apply]       预览已完成满 N 天的快照（默认 30），加 --apply 清理',
   '  receipt <requestId> [--result processing|completed|failed]  查询或报告本批处理状态',
   '  open <surface> [--bind-origin] [--port N] [--no-open]  起/复用并**打开浏览器**（--no-open 关掉）',
   '  wait <surface> [--session ID] [--timeout MS]  后台监听唤醒事件（fs.watch + 心跳）',
@@ -1209,6 +1210,11 @@ async function main(argv) {
   const stdinDoc = () => JSON.parse(readStdin());
 
   switch (command) {
+    case 'archive': {
+      if(args._.length!==1 || Object.keys(args).some(k=>!['_','days','apply'].includes(k)) ||
+         ('apply' in args && args.apply!==true)) throw Error('archive [--days N] [--apply]');
+      return archiveFeedback({days:parseIntFlag('days',args.days),apply:args.apply});
+    }
     case 'receipt': {
       if ('dsh-session' in args) throw Error('DSH 请使用原对话的 review_receipt 工具');
       const origin = desktopOrigin();

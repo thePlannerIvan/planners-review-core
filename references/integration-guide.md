@@ -84,8 +84,10 @@
 
 ## 投递和处理回执
 
-在提交前冻结内容并保存提交号。已持久化业务任务也可直接唤醒，必须带可唯一定位业务批次的标识。轮询 `review.receipt(submissionId)` 时根据原始 state 呈现状态。saved 只证明持久化，queued 证明入队，processing 表示已开始，completed 和 failed 为业务终态。accepted-unverified 或 unknown 显示等待确认。仅对明确未投递的 undelivered 或仍未投递的 saved 提供手动 `review.retry(submissionId)`，禁止自动切换通道补发。
+在提交前冻结内容并保存提交号。已持久化业务任务也可直接唤醒，必须带可唯一定位业务批次的标识。轮询 `review.receipt(submissionId)` 时根据原始 state 呈现状态。saved 只证明持久化，queued 证明入队，processing 表示已开始，completed 和 failed 为业务终态。accepted-unverified 或 unknown 显示等待确认。使用 `review.deliveryAction(state)` 决定操作。只有 undelivered 提供「重试通知」，其他非终态提供「检查状态」。点击后调用 `review.recoverDelivery(submissionId, state)`，桥先查同号回执，仅在点击前后均确认为未送达时调用原号 retry。桥不可用时保留已有任务，禁止重放业务写入或切换通道补发。
 
 DSH 在原对话调用 `review_receipt({requestId, state})`，省略 state 则查询。由 Dock 校验会话并写回，无需提升工作区权限。其他桌面通过 `node scripts/review-host.mjs receipt <requestId>` 在原 Agent 查询，附加 `--result processing|completed|failed` 登记处理证据。回执关联由宿主生成，网页不能指定原对话。批次数据留在用户本机的私有状态目录中，不进入项目版本库。删除旧批次前确认已完成且不再需要重试。
 
 第三方宿主可从 `scripts/lib/feedback.mjs` 导入 `createFeedback`，提供可信 origin（host、thread）、规范 surface 路径和异步 deliver 回调。回调接收稳定 requestId、通知 message 和不可变 snapshot 引用，仅返回可以核实的投递状态。宿主自身负责呈现和身份验证，不要从网页解析路由目标。
+
+独立反馈不覆盖主文件时，surface 显式声明 `capabilities: ["writeSnapshot"]`，调用 `await review.writeSnapshot(payload, {submissionId})` 后按原号 wake。宿主未启用此能力时停止提交，禁止降级为 write。两种写入不可共用批次号。无绑定 HTTP 宿主将独立反馈存入 surface 旁的 `.review-snapshots/`。

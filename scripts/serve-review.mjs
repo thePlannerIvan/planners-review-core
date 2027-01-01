@@ -208,7 +208,7 @@ function resolveInRoot(urlPath) {
 
 // watch（相对 surface 文件）：有声明就**只盯那几个文件**，与插件侧同义；没声明才按整棵树摘要。
 /** 宿主**真的**能做什么。广告出去就等于承诺 —— 页面会照着它摆控件。 */
-const HOST_CAPABILITIES = ['asset-upload', 'draft', ...(commandEnabled(doc) ? ['command'] : [])];
+const HOST_CAPABILITIES = ['asset-upload', 'draft', 'writeSnapshot', ...(commandEnabled(doc) ? ['command'] : [])];
 /** surface 声明它**要**什么（可省，默认什么都不要）。 */
 const DECLARED_CAPABILITIES = Array.isArray(doc.capabilities) ? doc.capabilities : [];
 const EFFECTIVE_CAPABILITIES = HOST_CAPABILITIES.filter((c) => DECLARED_CAPABILITIES.includes(c));
@@ -480,6 +480,33 @@ const server = createServer(async (req, res) => {
         json(res, 200, { ok: true });
         return setTimeout(() => shutdownWithReason('shutdown', 'requested via /__review/shutdown', 0), 20);
       }
+      if (pathname === '/__review/write-snapshot') {
+        if (!guardLocalMutation(req,res,'json')) return;
+        if (!EFFECTIVE_CAPABILITIES.includes('writeSnapshot'))
+          return json(res,403,{ok:false,error:'writeSnapshot not enabled'});
+        const build=hostBuildStatus();
+        if (build.staleHost) return json(res,409,staleHostFailure(build));
+        try {
+          const sid=req.headers['x-review-submission-id']?.trim();
+          if (!sid || sid.length>512) throw Error('invalid submissionId');
+          const payload=JSON.parse(await readBody(req));
+          if (feedback) return json(res,200,{ok:true,persisted:true,duplicate:!feedback.saveSnapshot(sid,payload)});
+          const key=createHash('sha256').update(sid).digest('hex');
+          const path=join(surfaceDir,'.review-snapshots',key+'.json');
+          const admitted=admitWrite(PROJECT_ROOT_LEXICAL,path,'snapshot');
+          if (!admitted.ok) return json(res,admitted.status,{ok:false,error:admitted.error});
+          if ([FEEDBACK,DRAFT].some(p=>p && pathsCollide(PROJECT_ROOT_LEXICAL,path,p)))
+            throw Error('snapshot path conflict');
+          const bytes=JSON.stringify(payload,null,2)+'\n';
+          const duplicate=existsSync(admitted.target);
+          if (duplicate && readFileSync(admitted.target,'utf8')!==bytes) throw Error('submission conflict');
+          if (!duplicate) {
+            mkdirSync(dirname(admitted.target),{recursive:true});
+            atomicWrite(admitted.target,bytes);
+          }
+          return json(res,200,{ok:true,persisted:true,duplicate});
+        } catch(error) { return json(res,400,{ok:false,error:error.message}); }
+      }
       if (pathname === '/__review/write') {
         if (!guardLocalMutation(req, res, 'json')) return;
         if (FEEDBACK === null) return json(res, 409, { ok: false, error: '这个面没有 feedback 文件（surface 里没写 feedback）' });
@@ -488,8 +515,6 @@ const server = createServer(async (req, res) => {
           req.resume?.();
           return json(res, 409, staleHostFailure(build));
         }
-        const admitted = admitWrite(PROJECT_ROOT_LEXICAL, FEEDBACK, 'feedback');
-        if (!admitted.ok) return json(res, admitted.status, { ok: false, error: admitted.error });
         try {
           const rawBody = await readBody(req);
           const payload = JSON.parse(rawBody);
@@ -498,6 +523,8 @@ const server = createServer(async (req, res) => {
             if(!feedback.prepare(sid,payload))
               return json(res,200,{ok:true,persisted:true,duplicate:true});
           }
+          const admitted = admitWrite(PROJECT_ROOT_LEXICAL, FEEDBACK, 'feedback');
+          if (!admitted.ok) return json(res, admitted.status, { ok: false, error: admitted.error });
           mkdirSync(dirname(admitted.target), { recursive: true });
           // 接入日志（append-only）：只记宿主自身投递回执与载荷字节，不窥探或复写上层业务字段。
           try {

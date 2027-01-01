@@ -63,7 +63,7 @@ test('bound HTTP host isolates generations, sessions and one-shot waiter receipt
   const {promisify}=await import('node:util');
   const {fileURLToPath}=await import('node:url');
   const cli=fileURLToPath(new URL('../scripts/review-host.mjs',import.meta.url));
-  writeFileSync(f.surface,JSON.stringify({contract_version:'review-surface/2.0.0',id:'test/host',project_root:'.',dir:'.',title:'demo',entry:'index.html',feedback:'feedback.json',wake:{mode:'queue',text:'test'}}));
+  writeFileSync(f.surface,JSON.stringify({contract_version:'review-surface/2.0.0',id:'test/host',capabilities:['writeSnapshot'],project_root:'.',dir:'.',title:'demo',entry:'index.html',feedback:'feedback.json',wake:{mode:'queue',text:'test'}}));
   writeFileSync(join(f.root,'index.html'),'{{REVIEW_BRIDGE}}');
   function run(thread,...args){
     const env={...process.env,HOME:f.root,CODEX_THREAD_ID:'',ANTIGRAVITY_CONVERSATION_ID:'a0000000-0000-0000-0000-00000000000'+thread,ANTIGRAVITY_LS_ADDRESS:''};
@@ -77,11 +77,13 @@ test('bound HTTP host isolates generations, sessions and one-shot waiter receipt
   const first=await open(1),second=await open(2);
   assert.notEqual(first,second);
   assert.equal((await run(1,'open',f.surface,'--no-open','--bind-origin')).url,first);
-  const post=(path,data={},id='')=>fetch(new URL('/__review/'+path,first),{method:'POST',headers:{'content-type':'application/json','x-review-generation':id,'x-review-submission-id':'testA'},body:JSON.stringify(data)});
+  const post=(path,data={},id='',sid='testA')=>fetch(new URL('/__review/'+path,first),{method:'POST',headers:{'content-type':'application/json','x-review-generation':id,'x-review-submission-id':sid},body:JSON.stringify(data)});
   const old=await (await post('attach')).json();
   const next=await (await post('attach')).json();
   assert.equal((await post('write',{demo:true},old.generation)).status,409);
   const target=join(f.root,'feedback.json');
+  assert.equal((await post('write-snapshot',{note:'slow'},next.generation,'note')).status,200);
+  assert.equal((await post('wake',{submissionId:'note'},next.generation,'note')).status,200);
   mkdirSync(target);
   assert.equal((await post('write',{demo:true},next.generation)).ok,false);
   assert.equal((await post('wake',{submissionId:'testA'},next.generation)).ok,false);
@@ -251,4 +253,95 @@ test('a process exiting before its turn leaves a recoverable saved batch, even w
   await Promise.all([a.retry('second'),createFeedback(f).retry('second')]);
   assert.deepEqual(f.sent.map(x=>x.submissionId),['first','second']);
   assert.equal(a.receipt('second').state,'queued');
+});
+
+test('standalone snapshot cannot confirm a failed feedback write or be reused as one', async t=>{
+  const f=fixture(t), box=createFeedback(f), note={text:'slow'};
+  box.prepare('failed',note);
+  assert.throws(()=>box.saveSnapshot('failed',note),/conflict/);
+  await assert.rejects(box.submit('failed','read'),/unconfirmed/);
+  assert.equal(box.saveSnapshot('note',note),true);
+  assert.equal(createFeedback(f).saveSnapshot('note',note),false);
+  assert.throws(()=>box.saveSnapshot('note',{text:'changed'}),/conflict/);
+  assert.throws(()=>box.prepare('note',note),/conflict/);
+  await box.submit('note','read');
+  assert.deepEqual(JSON.parse(readFileSync(f.sent[0].snapshot)),note);
+});
+
+test('a claimed batch survives surface removal and releases the next conversation turn',async t=>{
+  const f=fixture(t);
+  const {reportBatch}=await import('../scripts/lib/feedback.mjs');
+  f.deliver.requiresTerminal=true;
+  const box=createFeedback(f);
+  await box.submit('1','first');
+  const request={root:f.root,origin:f.origin,requestId:f.sent[0].requestId};
+  assert.equal(reportBatch({...request,state:'processing'}).claimed,true);
+  rmSync(f.surface);
+  assert.equal(reportBatch(request).state,'processing');
+  for(const origin of [{host:'test',thread:'two'},{host:'other',thread:'one'}]){
+    assert.throws(()=>reportBatch({...request,origin,state:'completed'}),/origin/);
+  }
+  assert.equal(reportBatch({...request,state:'completed'}).state,'completed');
+  assert.throws(()=>createFeedback(f),/ENOENT/);
+  const surface=join(f.root,'other.json');
+  writeFileSync(surface,'{}');
+  assert.equal((await createFeedback({...f,surface}).submit('2','second')).state,'queued');
+});
+
+test('pending batches expose only this origin’s unfinished receipt metadata after a move',async t=>{
+  const f=fixture(t);
+  const {listPendingBatches}=await import('../scripts/lib/feedback.mjs');
+  const box=createFeedback(f);
+  await box.submit('a','private text');
+  await box.submit('b','second');
+  await createFeedback({...f,origin:{host:'test',thread:'two'}}).submit('c','other');
+  box.report('b','failed');
+  rmSync(f.surface);
+  const expected={requestId:f.sent[0].requestId,submissionId:'a',state:'queued',at:box.receipt('a').at};
+  assert.deepEqual(listPendingBatches(f),[expected]);
+  assert.deepEqual(listPendingBatches({...f,origin:{host:'another',thread:'one'}}),[]);
+  box.report('a','completed');
+  assert.deepEqual(listPendingBatches(f),[]);
+});
+
+test('archive previews completed snapshots and preserves pending batches and replay protection',async t=>{
+  const f=fixture(t), home=f.root;
+  f.root=join(home,'.local','state','planners-review');
+  const {execFileSync}=await import('node:child_process');
+  const {fileURLToPath}=await import('node:url');
+  const cli=fileURLToPath(new URL('../scripts/review-host.mjs',import.meta.url));
+  const archive=(...args)=>JSON.parse(execFileSync(process.execPath,[cli,'archive',...args],{env:{HOME:home}}));
+  const box=createFeedback(f);
+  for(const id of ['done','queued','processing','failed','unknown','undelivered','saved']){
+    box.save(id,{id});
+    if(id==='saved') continue;
+    const deliver=async batch=>{
+      f.sent.push(batch);
+      if(id==='unknown') throw Error('timeout');
+      return {state:id==='undelivered'?'undelivered':'queued'};
+    };
+    await createFeedback({...f,deliver}).submit(id,'read');
+  }
+  box.report('processing','processing');
+  box.report('failed','failed');
+  const completed=box.report('done','completed');
+  const [done,...pending]=f.sent;
+  assert.equal(archive().batches.length,0);
+  const preview=archive('--days','0');
+  assert.deepEqual(preview.batches.map(b=>b.requestId),[done.requestId]);
+  assert.equal(preview.bytes,readFileSync(done.snapshot).length);
+  assert.deepEqual(archive('--days','0','--apply').batches,preview.batches);
+  assert.equal(archive('--days','0').bytes,0);
+  for(const batch of pending) assert.equal(JSON.parse(readFileSync(batch.snapshot)).id,batch.submissionId);
+  const again=createFeedback(f);
+  assert.equal(again.save('done',{id:'done'}),false);
+  assert.throws(()=>again.save('done',{id:'changed'}),/conflict/);
+  assert.throws(()=>again.saveSnapshot('done',{id:'done'}),/conflict/);
+  again.assertConfirmed('done',true);
+  assert.deepEqual(await again.submit('done','read'),completed);
+  await assert.rejects(again.submit('done','other'),/conflict/);
+  assert.deepEqual(await again.retry('done'),completed);
+  assert.equal(again.report('done','processing').claimed,false);
+  assert.throws(()=>readFileSync(done.snapshot),{code:'ENOENT'});
+  assert.equal(f.sent.length,6);
 });

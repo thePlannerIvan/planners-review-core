@@ -1,6 +1,6 @@
 /** Host-owned batch archive. No routing inputs come from the surface or its page. */
 import {createHash, randomUUID} from 'node:crypto';
-import {appendFileSync, readdirSync, mkdirSync, writeFileSync, readFileSync, existsSync, realpathSync, linkSync, unlinkSync} from 'node:fs';
+import {lstatSync, appendFileSync, readdirSync, mkdirSync, writeFileSync, readFileSync, existsSync, realpathSync, linkSync, unlinkSync} from 'node:fs';
 import {setTimeout as pause} from 'node:timers/promises';
 import {homedir} from 'node:os';
 import {fileURLToPath} from 'node:url';
@@ -8,7 +8,8 @@ import {join} from 'node:path';
 
 export const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 export const feedbackRoot = () => join(homedir(), '.local', 'state', 'planners-review');
-export const bindingKey = (origin,surface) => digest([origin.host,origin.thread,realpathSync(surface)]);
+const archivedBinding = (origin,path) => digest([origin.host,origin.thread,path]);
+export const bindingKey = (origin,surface) => archivedBinding(origin,realpathSync(surface));
 const read = path => JSON.parse(readFileSync(path,'utf8'));
 function once(path,value) {
   const tmp=path+'.'+randomUUID();
@@ -85,13 +86,33 @@ export function createFeedback({origin,surface,deliver,root=feedbackRoot(),delay
     const dir=join(root,requestId);
     return {dir,requestId,snapshot:join(dir,'data.json')};
   }
-  function prepare(id,data) {
+  function prepareData(id,data,kind) {
     const {dir,snapshot}=batch(id);
     mkdirSync(dir,{recursive:true,mode:0o700});
-    if(existsSync(join(dir,'request.json')) && !existsSync(snapshot)) throw Error('submission conflict');
-    const fresh=once(snapshot,data);
-    if(!fresh && digest(read(snapshot))!==digest(data)) throw Error('submission conflict');
+    const admitted=existsSync(join(dir,'request.json'));
+    const mode=join(dir,'write-kind.json');
+    // Existing snapshots predate independent writes and belong to the feedback file.
+    if(!admitted && !existsSync(snapshot)) once(mode,kind);
+    if((existsSync(mode) ? read(mode) : 'feedback')!==kind) throw Error('submission conflict');
+    // Never repopulate an admitted batch. Archive publishes the digest before
+    // removing the snapshot, so a duplicate can also race safely with cleanup.
+    if(admitted || !once(snapshot,data)) {
+      let hash;
+      try { hash=digest(read(snapshot)); }
+      catch(e) {
+        if(e.code!=='ENOENT') throw e;
+        const archive=join(dir,'archive.json');
+        if(existsSync(archive)) hash=read(archive).digest;
+      }
+      if(hash!==digest(data)) throw Error('submission conflict');
+    }
     return !existsSync(join(dir,'saved.json'));
+  }
+  function prepare(id,data) {
+    return prepareData(id,data,'feedback');
+  }
+  function saveSnapshot(id,data) {
+    return prepareData(id,data,'snapshot') && confirm(id);
   }
   function save(id,data) {
     return prepare(id,data) && confirm(id);
@@ -103,31 +124,12 @@ export function createFeedback({origin,surface,deliver,root=feedbackRoot(),delay
   }
   function assertConfirmed(id,required=false) {
     const {dir,snapshot}=batch(id);
-    const prepared=existsSync(snapshot);
+    const prepared=existsSync(snapshot) || existsSync(join(dir,'archive.json'));
     if((required && !prepared) || (prepared && !existsSync(join(dir,'saved.json')))) {
       throw Error('unconfirmed write');
     }
   }
-  function receipt(id) {
-    const {dir}=batch(id);
-    for(const key of ['result','processing','received','delivery','attempt','saved']){
-      const file=join(dir,key+'.json');
-      if(existsSync(file)) return {submissionId:id,...read(file)};
-    }
-    return {submissionId:id,state:'unknown'};
-  }
-  function report(id,state) {
-    const {dir}=batch(id);
-    if(!existsSync(join(dir,'attempt.json'))) throw Error('unknown batch');
-    if(!['processing','completed','failed'].includes(state)) throw Error('invalid result');
-    if(state==='processing'){
-      const fresh=!existsSync(join(dir,'result.json')) && once(join(dir,'processing.json'),{state,at:Date.now()});
-      const current=receipt(id);
-      return {...current,claimed:fresh && current.state==='processing'};
-    }
-    once(join(dir,'result.json'),{state,at:Date.now()});
-    return receipt(id);
-  }
+  const {receipt,report}=receipts(batch);
   async function retry(id) {
     const {dir}=batch(id);
     const {state}=receipt(id);
@@ -146,7 +148,7 @@ export function createFeedback({origin,surface,deliver,root=feedbackRoot(),delay
     const {dir,requestId,snapshot}=batch(id);
     mkdirSync(dir,{recursive:true,mode:0o700});
     const notice=join(dir,'request.json');
-    const payload={text,surface:realpathSync(surface),submissionId:id,snapshot:existsSync(snapshot)?snapshot:null};
+    const payload={text,surface:realpathSync(surface),submissionId:id,snapshot:existsSync(snapshot)||existsSync(join(dir,'archive.json'))?snapshot:null};
     if(!once(notice,payload) && digest(read(notice))!==digest(payload)) throw Error('submission conflict');
     once(join(dir,'saved.json'),{state:'saved',at:Date.now()});
     if(!deliver || receipt(id).state!=='saved') return receipt(id);
@@ -193,7 +195,7 @@ export function createFeedback({origin,surface,deliver,root=feedbackRoot(),delay
     return {kind:'wake',submission_id:submissionId,unit,text:payload.text,requestId,
       notice,snapshot:payload.snapshot,message:feedbackMessage(origin,requestId,notice)};
   }
-  return {offer,receive,prepare,confirm,save,assertConfirmed,submit,receipt,report,retry,binding};
+  return {offer,receive,prepare,confirm,save,saveSnapshot,assertConfirmed,submit,receipt,report,retry,binding};
 }
 
 function feedbackMessage(origin,id,notice){
@@ -209,10 +211,96 @@ function feedbackMessage(origin,id,notice){
   ].join('\n');
 }
 
+function receipts(batch) {
+  function receipt(id) {
+    const {dir}=batch(id);
+    for(const key of ['result','processing','received','delivery','attempt','saved']){
+      const file=join(dir,key+'.json');
+      if(existsSync(file)) return {submissionId:id,...read(file)};
+    }
+    return {submissionId:id,state:'unknown'};
+  }
+  function report(id,state) {
+    const {dir}=batch(id);
+    if(!existsSync(join(dir,'attempt.json'))) throw Error('unknown batch');
+    if(!['processing','completed','failed'].includes(state)) throw Error('invalid result');
+    if(state==='processing'){
+      const fresh=!existsSync(join(dir,'result.json')) && once(join(dir,'processing.json'),{state,at:Date.now()});
+      const current=receipt(id);
+      return {...current,claimed:fresh && current.state==='processing'};
+    }
+    once(join(dir,'result.json'),{state,at:Date.now()});
+    return receipt(id);
+  }
+  return {receipt,report};
+}
+
+// request.json already holds the canonical path at admission. Never resolve it
+// against today's filesystem or use this archive to reopen a business surface.
+function archivedSubmission(dir,origin,requestId) {
+  const {surface,submissionId}=read(join(dir,'request.json'));
+  return digest([archivedBinding(origin,surface),submissionId])===requestId ? submissionId : null;
+}
+
 export function reportBatch({origin,requestId,state,root=feedbackRoot()}) {
-  if(!origin || !/^[a-f0-9]{64}$/.test(requestId)) throw Error('invalid origin or request');
-  const {surface,submissionId}=read(join(root,requestId,'request.json'));
-  const box=createFeedback({surface,origin,root});
-  if(digest([box.binding,submissionId])!==requestId) throw Error('wrong origin');
+  if(!origin?.host || !origin.thread || !/^[a-f0-9]{64}$/.test(requestId)) throw Error('invalid origin or request');
+  const dir=join(root,requestId);
+  const submissionId=archivedSubmission(dir,origin,requestId);
+  if(!submissionId) throw Error('wrong origin');
+  const box=receipts(()=>({dir}));
   return state?box.report(submissionId,state):box.receipt(submissionId);
+}
+
+export function listPendingBatches({origin,root=feedbackRoot()}) {
+  if(!origin?.host || !origin.thread) throw Error('missing origin');
+  if(!existsSync(root)) return [];
+  const pending=[];
+  for(const requestId of readdirSync(root)){
+    if(!/^[a-f0-9]{64}$/.test(requestId)) continue;
+    const dir=join(root,requestId);
+    if(!existsSync(join(dir,'request.json')) || existsSync(join(dir,'result.json'))) continue;
+    const submissionId=archivedSubmission(dir,origin,requestId);
+    if(!submissionId) continue;
+    const {state,at}=receipts(()=>({dir})).receipt(submissionId);
+    if(at && !['completed','failed'].includes(state)) pending.push({requestId,submissionId,state,at});
+  }
+  return pending.sort((a,b)=>a.at-b.at);
+}
+
+// Only the immutable payload expires. Keep the original notice, write kind,
+// claims, receipts and conversation journal, including outstanding turn markers.
+export function archiveFeedback({days=30,apply=false}={}) {
+  if(!Number.isSafeInteger(days) || days<0 || typeof apply!=='boolean') throw Error('invalid archive options');
+  const root=feedbackRoot();
+  const cutoff=Date.now()-days*86400000;
+  const summary={days,apply,batches:[],bytes:0,skipped:[]};
+  if(!existsSync(root)) return summary;
+  if(!lstatSync(root).isDirectory()) throw Error('invalid feedback root');
+  for(const entry of readdirSync(root,{withFileTypes:true})) {
+    const requestId=entry.name;
+    if(!entry.isDirectory() || !/^[a-f0-9]{64}$/.test(requestId)) continue;
+    const dir=join(root,requestId);
+    const snapshot=join(dir,'data.json');
+    if(!existsSync(snapshot) || !existsSync(join(dir,'result.json'))) continue;
+    try {
+      const files=['result','attempt','request','saved','data'];
+      if(!files.every(name=>lstatSync(join(dir,name+'.json')).isFile())) throw Error('invalid archive');
+      const {state,at}=read(join(dir,'result.json'));
+      if(state!=='completed' || !Number.isSafeInteger(at) || at<=0 || at>cutoff) continue;
+      if(read(join(dir,'request.json')).snapshot!==snapshot) throw Error('snapshot mismatch');
+      const bytes=lstatSync(snapshot).size;
+      const hash=digest(read(snapshot));
+      const archive=join(dir,'archive.json');
+      // Publish the digest before unlinking. A stopped run can resume safely.
+      if(apply) once(archive,{digest:hash});
+      if((apply || existsSync(archive)) && (!lstatSync(archive).isFile() || read(archive).digest!==hash))
+        throw Error('archive mismatch');
+      if(apply) unlinkSync(snapshot);
+      summary.batches.push({requestId,at,bytes});
+      summary.bytes+=bytes;
+    } catch(e) {
+      summary.skipped.push({requestId,reason:e.code || 'invalid batch'});
+    }
+  }
+  return summary;
 }

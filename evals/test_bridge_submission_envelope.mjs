@@ -20,7 +20,7 @@ async function connectPostMessageBridge() {
       if (data.type === 'hello') {
         queueMicrotask(() => listener({
           source: parent,
-          data: { __review: true, type: 'init', nonce: data.nonce, capabilities: ['draft'] },
+          data: { __review: true, type: 'init', nonce: data.nonce, capabilities: ['draft','writeSnapshot'] },
         }));
       }
       if (data.type === 'call') {
@@ -49,7 +49,7 @@ async function connectHttpBridge() {
   const requests = [];
   const fetcher = async (url, init = {}) => {
     requests.push({ url, init });
-    if (url.endsWith('capabilities')) return { ok: true, json: async () => ({ capabilities: ['draft'] }) };
+    if (url.endsWith('capabilities')) return { ok: true, json: async () => ({ capabilities: ['draft','writeSnapshot'] }) };
     if (url.endsWith('version')) return { ok: true, json: async () => ({ token: 'v1' }) };
     return { ok: true, json: async () => ({ ok: true }) };
   };
@@ -236,4 +236,38 @@ test('serve-review records optional submission_id on kind:wake entries in wake-l
 test('standalone HTTP surfaces cannot claim an origin binding',async ()=>{
   const {review}=await connectHttpBridge();
   assert.equal(review.originBound,false);
+});
+
+test('independent snapshots use a dedicated route on both transports', async () => {
+  const a=await connectHttpBridge(), b=await connectPostMessageBridge();
+  for(const {review} of [a,b]) {
+    await review.writeSnapshot({note:'slow'},{submissionId:'note'});
+  }
+  assert.ok(a.requests.at(-1).url.endsWith('/__review/write-snapshot'));
+  assert.equal(a.requests.at(-1).init.headers['X-Review-Submission-Id'],'note');
+  assert.equal(b.posted.at(-1).method,'writeSnapshot');
+  assert.equal(b.posted.at(-1).submissionId,'note');
+});
+
+test('notification recovery rechecks delivery evidence and never replays commands', async () => {
+  for (const {review} of [await connectPostMessageBridge(), await connectHttpBridge()]) {
+    const retries = [];
+    review.retry = async id => { retries.push(id); return {submissionId:id,state:'queued'}; };
+    const receipt = (state, submissionId='t') => async () => ({submissionId,state});
+    review.receipt = receipt('undelivered');
+    assert.equal(review.deliveryAction('undelivered'), 'retry');
+    assert.equal(review.deliveryAction('saved'), 'check');
+    assert.equal(review.deliveryAction('failed'), null);
+    assert.equal((await review.recoverDelivery('t','unknown')).state,'undelivered');
+    assert.equal((await review.recoverDelivery('t','undelivered')).state,'queued');
+    for (const state of ['saved','unknown','accepted-unverified','queued','processing','completed','failed']) {
+      review.receipt = receipt(state);
+      assert.equal((await review.recoverDelivery('t','undelivered')).state,state);
+    }
+    for (const read of [receipt('undelivered','other'), async () => { throw Error('offline'); }]) {
+      review.receipt = read;
+      assert.equal((await review.recoverDelivery('t','undelivered')).state,'unknown');
+    }
+    assert.deepEqual(retries,['t']);
+  }
 });
